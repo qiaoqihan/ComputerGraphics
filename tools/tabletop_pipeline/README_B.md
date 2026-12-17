@@ -289,6 +289,16 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 - 结果：8 物体 + 桌面导出，总面数 2092，`validate_scene_dir` **PASS**（errors=0，warnings=3 均为 `needs_review` 提示）；无 view1 时正确使用兜底相机并提示，不伪造重投影误差。
 - 该照片仅用于验证真实照片上的检测/分割/补标合并链路，非组内采集素材；且由于四角与补标框为目测估计，布局物体位置/尺寸不具精度意义。实测也暴露出高角度视差问题：把高物体整块框入会使平面 footprint 偏大（详见第 9 节）。
 
+### Dandelion 2.0.0 预编译版实测（2026-12-17）
+
+用 `D:\Documents\ComputerGraphics\dandelion-2.0.0-windows-x64\dandelion.exe`（复制到 `TabletopHW\dandelion_run\` 运行，保持只读目录不动）从 `File → Open Scene` 依次打开两套导出场景的纯英文副本 `dandelion_run\scenes\main_desk` 与 `scenes\generalize_desk`：
+
+- 日志两次均输出 `scene loaded, 8/8 group(s) imported`，**无任何 error/warn**；每个 OBJ 的 mesh 名、面数与导出报告一致（desk 60、laptop 24、book1 12、book2 12、phone 12、tissue_box 12、mug 192、mouse 832 faces）。
+- 视口截图确认：8 个物体全部可见，位置/朝向/堆叠（两本书叠放）、尺寸比例与 `03_layout_topview.png` 一致；相机为 view1 solvePnP 给出的 4:3 视角（桌面居中、+Z 前方）；area/point 灯光正常照亮（无崩溃/无异常黑影）。
+- 实测发现两点（演示/验收时注意）：
+  1. **中文路径兼容问题**：直接选择 `...\02_导出场景与过程图\main_desk` 时，预编译版报 `failed: folder does not exist or path is a file` 并清空场景。原因是 `pfd::select_folder` 返回 UTF-8 字符串，而 `Scene::load` 直接用 `fs::path(directory)` 在 MSVC 下按本地 ANSI 代码页解释；**演示时把导出文件夹复制到纯英文路径打开**（如本测试的 `dandelion_run\scenes\...`），或在 A 的构建分支将路径改为 `std::filesystem::u8path(directory)` 即可。
+  2. **原始预编译版不解析 `map_Kd`**：视口里物体呈现 MTL 的 `Kd` 纯色（桌面棕色、书红色、纸巾盒白色、杯子浅色），未显示实拍/图集贴图；这是 A 的贴图/软光栅扩展负责的部分，UV/`map_Kd` 已在 OBJ/MTL/PNG 中给出，需在 A 扩展后的 Dandelion 构建里做最终纹理验收。
+
 ### 自动化测试
 
 ```powershell
@@ -315,7 +325,7 @@ $env:PYTHONPATH = 'D:\Documents\ComputerGraphics\TabletopHW\tools'
 4. **45° 附近 bbox+yaw 反解病态**：`|det|≤0.15` 时不反解，退回 bbox 尺寸，建议用 `size_cm` 覆盖或换分割 mask。
 5. **带贴图外部资产超面数**：为避免减面破坏 UV 默认不强行减面，只给 warning；若软光栅帧率不足，请在 Tripo/混元导出低/中面数版本，或设 `allow_texture_drop_on_decimate: true` 接受丢 UV。外部资产生成时必须为三角/多边形带 UV 的 OBJ，MTL 引用 PNG。
 6. **单目尺度依赖实测**：只有桌面长宽或 A4 纸（21.0×29.7 cm）至少一个已知尺寸，其余由单应性/像素比例推算；scale_reference 请如实写进 spec 供报告引用。
-7. **Dandelion 实际加载未在渲染器里跑**：本机无团队组装后的 C++ 工程/贴图扩展版可执行文件，当前用 `validate.py` 按 Dandelion 2.0.0 源码加载逻辑做静态校验（字段/网格名/材质名/贴图/四元数/近远裁面）。待 A 组装完成后，用 Dandelion 打开 `02_导出场景与过程图/main_desk/metadata.json` 做一次实际渲染验收；若 A 的 MTL 解析对 `Kd`/`Ks`/`map_Kd` 有额外约定（如 gamma 或贴图与 Kd 相乘），在 `export_scene.write_mtl` 处对齐即可。
+7. **Dandelion 原始预编译版实测通过，但尚未在 A 的贴图/阴影扩展构建里验收**：`dandelion-2.0.0-windows-x64\dandelion.exe` 已实测两套场景 8/8 组导入、无 error/warn、布局与相机正确（详见第 8 节）；该原始版不解析 `map_Kd`（显示 Kd 纯色）且对中文路径 `fs::path` 处理有误，需按第 8 节方式复制到英文路径查看，并在 A 组装完成后用其构建再次验收纹理/阴影；若 A 的 MTL 解析对 `Kd`/`Ks`/`map_Kd` 有额外约定（如 gamma 或贴图与 Kd 相乘），在 `export_scene.write_mtl` 处对齐即可。
 8. **交互 GUI 未在无桌面环境验证**：`annotate corners/box/quad` 基于 OpenCV highgui，需本机桌面会话运行；无 GUI 时全部可用 `set-corners/add-box/set-quad` 非交互命令（已在真实照片测试场景跑通）。
 9. **`layout.py` 的 `needs_review`**：表示该物体来自占位/兜底或补标反解，或防碰撞移动 >1.5 cm，需要人看 `03_layout_topview.png` 确认；最终 `validation.ok=False` 时 `build` 返回码 2，不要带病交付。
 
@@ -325,5 +335,5 @@ $env:PYTHONPATH = 'D:\Documents\ComputerGraphics\TabletopHW\tools'
 
 - **C 提供**：`01_采集与原始资产/<scene>/top.jpg, view1.jpg, view2.jpg`、`objects_spec.json`（每场景一份，物体清单/尺度依据/外部资产相对路径）；`assets_raw/<name>/*.obj/*.mtl/*.png`（Tripo/混元导出，带漫反射贴图、尽量低面数，注明上轴/正面朝向）。
 - **B 交付给 A**：`02_导出场景与过程图/<scene>/metadata.json` + 每个网格 OBJ/MTL/PNG；`<scene>_process/` 过程图与指标供 A/C 报告与 PPT 使用。
-- **A 需要知道**：① 1 单位=10 cm，桌面 y=0；② 材质名 `<mesh>_mat`、贴图 `map_Kd <stem>_tex.png`；③ OBJ 有 `vt` UV；④ metadata 灯光用 area+width 与 point；⑤ 若换场景只需重跑同一脚本（B 不硬编码物体列表，全部来自 spec + annotations + YOLO）。
+- **A 需要知道**：① 1 单位=10 cm，桌面 y=0；② 材质名 `<mesh>_mat`、贴图 `map_Kd <stem>_tex.png`；③ OBJ 有 `vt` UV；④ metadata 灯光用 area+width 与 point；⑤ 若换场景只需重跑同一脚本（B 不硬编码物体列表，全部来自 spec + annotations + YOLO）；⑥ 原始 exe 的 `Scene::load` 对中文路径不兼容（`fs::path` 未按 UTF-8 解码），建议在 A 分支改为 `u8path`，演示期间可将导出目录复制到纯英文路径打开；⑦ 原始 exe 不解析 `map_Kd`，贴图/UV 需 A 的扩展构建验收。
 - **提交物命名**：组内最终提交目录按方案 `01_采集与原始资产/`、`02_导出场景与过程图/`、`03_渲染图与录屏/`，`23-汇报PPT`、`23-报告`；B 负责的第一、二目录内容与过程分析图表已可按第 4 节一键重生成。

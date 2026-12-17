@@ -5,5 +5,6 @@ models/
 test_assets/
 work/
 02_导出场景与过程图/
+dandelion_run/
 __pycache__/
 *.pyc
