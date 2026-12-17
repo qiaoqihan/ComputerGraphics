@@ -1,6 +1,7 @@
 """纹理提取：俯拍桌面校正、俯视纹理裁切、斜视照片四边形裁图。"""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import cv2
@@ -9,8 +10,6 @@ import numpy as np
 from .geometry import OrientedFootprint, footprint_corners_world, rounded_rect_sdf
 from .homography import (
     apply_homography,
-    homography_image_to_table,
-    rectified_pixel_size,
     rectify_top_image,
     table_plane_to_rectified_pixel,
 )
@@ -290,7 +289,9 @@ def make_solid_color_strip(rgb01: tuple[float, float, float], size: tuple[int, i
 def make_default_texture(label: str, size: tuple[int, int] = (512, 512)) -> np.ndarray:
     """程序化默认纹理（没有实拍裁图时使用，带轻微纹理避免纯色塑料感）。"""
     w, h = size
-    rng = np.random.default_rng(abs(hash(label)) % (2 ** 32))
+    # 用内容固定哈希作种子（Python 内置 hash 受 PYTHONHASHSEED 随机化影响，跨进程不可复现）
+    seed = int.from_bytes(hashlib.md5(label.encode("utf-8")).digest()[:4], "little")
+    rng = np.random.default_rng(seed)
     base_colors = {
         "laptop": (0.16, 0.17, 0.19),
         "book": (0.62, 0.28, 0.22),
@@ -529,6 +530,8 @@ def _detect_plank_seams(grain_full: np.ndarray, clean: np.ndarray) -> tuple[np.n
         cols = clean_bool[a:b].all(axis=0)
         if int(cols.sum()) < max(8, int(0.05 * Wp)):
             cols = clean_bool[a:b].any(axis=0)
+        if not cols.any():
+            continue  # 该缝带完全落在非干净区域，无法估计剖面，跳过避免 NaN
         band = np.median(g[a:b][:, cols, :], axis=1).astype(np.float32)  # (n,3)
         t = np.linspace(0.0, 1.0, len(band), dtype=np.float32)[:, None]
         baseline = band[0:1] * (1.0 - t) + band[-1:] * t
@@ -695,6 +698,7 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
     }
     if disk_mask is not None:
         mask[~disk_mask] = 0
+        info["mask_coverage"] = float((mask > 0).sum() / max(disk_area, 1))
     if not mask.any():
         return rect_bgr, mask, info
 
@@ -786,6 +790,5 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
     info.update({
         "used": True,
         "largest_clean_rect_px": [int(bx), int(by), int(bw), int(bh)],
-        "mask_coverage": float((mask > 0).mean()),
     })
     return cleaned, mask, info

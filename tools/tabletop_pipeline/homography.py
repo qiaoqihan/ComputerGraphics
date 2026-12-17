@@ -28,11 +28,14 @@ def homography_image_to_table(image_corners: np.ndarray | list, table_cm: list[f
 
 
 def apply_homography(H: np.ndarray, pts: np.ndarray | list) -> np.ndarray:
-    """对 Nx2 点集施加单应变换。"""
+    """对 Nx2 点集施加单应变换。退化为 w≈0 的灭点时抛 ValueError（不静默产生 inf/NaN）。"""
     p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
     ones = np.ones((p.shape[0], 1), dtype=np.float64)
-    q = (H @ np.hstack([p, ones]).T).T
-    return q[:, :2] / q[:, 2:3]
+    q = (np.asarray(H, dtype=np.float64) @ np.hstack([p, ones]).T).T
+    w = q[:, 2]
+    if np.any(np.abs(w) < 1e-9):
+        raise ValueError("单应变换出现 w≈0 的退化点（桌面四角/标注点共线或标注退化）")
+    return q[:, :2] / w[:, None]
 
 
 def rectified_pixel_size(table_cm: list[float] | tuple[float, ...], px_per_cm: float = 8.0) -> tuple[int, int]:

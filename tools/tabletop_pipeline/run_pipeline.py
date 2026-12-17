@@ -356,7 +356,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "ellipse_observed": view1_circle_ellipse,
                 })
                 if not camera_pose.get("valid"):
-                    print(f"[view1] 警告：圆形桌面相机标定未通过（{camera_pose.get('reason')}），请人工核对桌沿标注/焦距。")
+                    print(f"[view1] 警告：圆形桌面相机标定未通过（{camera_pose.get('reason')}），回退默认兜底相机，请人工核对桌沿标注/焦距。")
+                    camera_pose = None
             except Exception as e:
                 print(f"[build] 圆形桌面 view1 相机标定失败: {e}")
                 camera_pose = None
@@ -395,6 +396,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         view1_comp["corner_refinement"] = _refine_brief(view1_refine)
         camera_pose = solve_camera_pose(view1_path, view1_corners, spec["table_cm"],
                                         spec.get("camera"), eval_points=ann.get("eval_points"))
+        if not camera_pose.get("valid"):
+            print(f"[view1] 警告：矩形桌面相机标定未通过（{camera_pose.get('reason', 'invalid')}），回退默认兜底相机。")
+            save_json(wdir / "camera.json", pose_for_output_json(camera_pose))
+            camera_pose = None
 
     if camera_pose is not None and view1_path is not None:
         save_json(wdir / "camera.json", pose_for_output_json(camera_pose))
@@ -438,7 +443,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 print(f"[view1] 底面单应反投影 {oid}: {fp['width_cm']:.1f}×{fp['depth_cm']:.1f}cm")
         for w in view1_metrology.get("warnings", []):
             print(f"[view1] 提示: {w}")
-    elif table_shape != "circle":
+    elif table_shape != "circle" and view1_comp is None:
         print("[build] 提示：未找到 view1_corners，使用默认兜底相机（不计算重投影误差）。")
 
     spec_dir = spec_path.parent

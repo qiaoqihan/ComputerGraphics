@@ -346,7 +346,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 fp.source = "bbox"
             measured_from = f"yolo_{'seg' if used_mask else 'det'}({matched_det.get('class_name', '')})"
             # 合理性检查：分割轮廓异常（例如把整张桌子/桌布当成物体）时退回 bbox
-            if fp.width > W * 0.9 or fp.depth > W * 0.9 or fp.width <= 1.0 or fp.depth <= 1.0:
+            if fp.width > W * 0.9 or fp.depth > D * 0.9 or fp.width <= 1.0 or fp.depth <= 1.0:
                 warnings.append(f"{oid}: 检测足迹异常 ({fp.width:.1f}x{fp.depth:.1f} cm)，改用检测框")
                 fp = bbox_to_world_footprint(matched_det["bbox"], H_img_to_world)
                 fp.source = "bbox"
@@ -467,9 +467,17 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         if fp.depth > fp.width:
             fp.width, fp.depth = fp.depth, fp.width
             fp.yaw_deg = norm_angle_90(fp.yaw_deg - 90.0)
+        if not math.isfinite(fp.yaw_deg):
+            warnings.append(f"{oid}: yaw 非有限值，重置为 0°")
+            fp.yaw_deg = 0.0
         fp.yaw_deg = wrap_angle_deg(fp.yaw_deg)
-        fp.width = max(0.5, fp.width)
-        fp.depth = max(0.5, fp.depth)
+        if not (math.isfinite(fp.width) and math.isfinite(fp.depth)):
+            warnings.append(f"{oid}: 足迹尺寸非有限值 ({fp.width}, {fp.depth})，回退为 0.5 cm")
+        fp.width = max(0.5, fp.width) if math.isfinite(fp.width) else 0.5
+        fp.depth = max(0.5, fp.depth) if math.isfinite(fp.depth) else 0.5
+        if not (math.isfinite(fp.cx) and math.isfinite(fp.cz)):
+            warnings.append(f"{oid}: 中心坐标非有限值 ({fp.cx}, {fp.cz})，重置到桌面中心")
+            fp.cx, fp.cz = 0.0, 0.0
 
         # 高度
         proc_dims: dict[str, float] = {}
@@ -607,7 +615,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         else:
             collision_w, collision_d = fp.width, fp.depth
 
-        needs_review = fp.source in ("placeholder",)
+        needs_review = fp.source in ("placeholder", "fallback", "view1_base_polygon")
         entries.append({
             "id": oid,
             "label": label,

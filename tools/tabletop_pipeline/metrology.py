@@ -232,11 +232,15 @@ def complete_rectangle_corner(raw_corners: Any,
     obs_world = world[obs].astype(np.float32)
 
     candidates: list[dict[str, Any]] = []
+    p3p_error: str | None = None
     try:
         ok, rvecs, tvecs = cv2.solveP3P(
             obs_world, obs_img.reshape(-1, 1, 2), K, None, cv2.SOLVEPNP_AP3P)
-    except Exception:
+        if not (ok and rvecs):
+            p3p_error = "solveP3P 无解"
+    except Exception as e:  # noqa: BLE001
         ok, rvecs, tvecs = False, [], []
+        p3p_error = f"solveP3P 异常: {e}"
 
     if ok and rvecs:
         diag = float(math.hypot(image_size[0], image_size[1])) if image_size else None
@@ -263,7 +267,8 @@ def complete_rectangle_corner(raw_corners: Any,
             area, crosses, convex = _polygon_geometry(proj)
             roll, roll_defined = camera_roll_deg(R)
             diff = (roll - float(roll_prior_deg) + 180.0) % 360.0 - 180.0
-            roll_err = abs(diff) if roll_defined else 0.0
+            # roll 无定义（光轴近似垂直桌面）时不视为满足先验，按固定惩罚处理
+            roll_err = abs(diff) if roll_defined else 30.0
             outside_px = 0.0
             if image_size is not None:
                 Wi, Hi = float(image_size[0]), float(image_size[1])
@@ -336,7 +341,9 @@ def complete_rectangle_corner(raw_corners: Any,
     full[miss] = para
     result["corners_px"] = full.tolist()
     result["method"] = "parallelogram_fallback"
-    result["note"] = "P3P 未找到满足相机在上方且凸四边形约束的解，退回仿射平行四边形补角"
+    base_note = "P3P 未找到满足相机在上方且凸四边形约束的解"
+    result["note"] = f"{base_note}（{p3p_error}），退回仿射平行四边形补角" if p3p_error \
+        else f"{base_note}（候选解均不满足约束），退回仿射平行四边形补角"
     result["candidates"] = candidates[:4]
     return result
 

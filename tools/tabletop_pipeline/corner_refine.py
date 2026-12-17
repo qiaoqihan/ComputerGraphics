@@ -105,7 +105,7 @@ def _fit_side_line(chans: list[tuple[np.ndarray, np.ndarray]], p0: np.ndarray, p
         k = min(good, key=lambda kk: abs(float(offsets[kk])))
         v_sub, w_sub = _subpixel_peak(offsets, vals, k)
         # 带边界附近的峰多为搜索带截断或旁边物体/阴影，不作为可靠桌边点
-        if abs(v_sub) > band_px + 0.5 or abs(v_sub) > 0.88 * band_px:
+        if abs(v_sub) > 0.88 * band_px:
             continue
         sample_u.append(float(us[i]))
         sample_v.append(float(v_sub))
@@ -184,7 +184,7 @@ def _fit_side_line(chans: list[tuple[np.ndarray, np.ndarray]], p0: np.ndarray, p
         "point": point,
         "direction": direction,
         "offset_mid_px": float(mid_off),
-        "offset_span_px": float((a + b * length) - a),
+        "offset_span_px": float(b * length),
         "slope": float(b),
         "tangent": tangent,
         "length": length,

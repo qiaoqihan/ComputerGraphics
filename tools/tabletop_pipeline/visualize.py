@@ -24,11 +24,6 @@ PALETTE_BGR = [
 ]
 
 
-def color_for_id(key: str) -> tuple[int, int, int]:
-    h = abs(hash(str(key)))
-    return PALETTE_BGR[h % len(PALETTE_BGR)]
-
-
 def draw_detections(image_path: str | Path, detections: list[dict[str, Any]], out_path: str | Path,
                     manual_boxes: list[dict[str, Any]] | None = None,
                     corners_px: list | None = None,
@@ -193,6 +188,21 @@ def draw_layout_topview(layout: dict[str, Any], out_path: str | Path) -> None:
     plt.close(fig)
 
 
+def _project_visible(camera_pose: dict[str, Any], pts: np.ndarray) -> np.ndarray | None:
+    """投影点集；若有点位于相机后方（相机坐标 z<=0）或非有限值，返回 None（避免镜像投影）。"""
+    p = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    rvec = np.asarray(camera_pose.get("rvec", np.zeros(3)), dtype=np.float64).reshape(3, 1)
+    tvec = np.asarray(camera_pose.get("tvec", np.zeros(3)), dtype=np.float64).reshape(3, 1)
+    R, _ = cv2.Rodrigues(rvec)
+    z = (p @ R.T + tvec.reshape(1, 3))[:, 2]
+    if np.any(z <= 1e-4):
+        return None
+    proj = project_points_world(camera_pose, p)
+    if not np.all(np.isfinite(proj)):
+        return None
+    return proj
+
+
 def _polyline_3d_box(cx: float, cz: float, w: float, d: float, yaw: float, y0: float, y1: float) -> tuple[np.ndarray, np.ndarray]:
     """返回底面与顶面 4 角（世界坐标 X,Y,Z，cm，Nx3）。"""
     base_xz = footprint_corners_world(cx, cz, w, d, yaw)
@@ -216,10 +226,11 @@ def draw_camera_overlay(view1_path: str | Path, camera_pose: dict[str, Any], lay
         R = min(W, D) / 2.0
         th = np.linspace(0.0, 2.0 * math.pi, 129)
         table_pts = np.column_stack([R * np.cos(th), np.zeros(len(th)), R * np.sin(th)])
-        proj = project_points_world(camera_pose, table_pts)
-        cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
-        cv2.drawMarker(img, tuple(np.round(proj[0]).astype(int)), (0, 255, 255),
-                       cv2.MARKER_CROSS, 16, 2)
+        proj = _project_visible(camera_pose, table_pts)
+        if proj is not None:
+            cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
+            cv2.drawMarker(img, tuple(np.round(proj[0]).astype(int)), (0, 255, 255),
+                           cv2.MARKER_CROSS, 16, 2)
         if table_circle_px:
             c = table_circle_px.get("center_px")
             a, b = table_circle_px.get("semi_axes_px", [0, 0])
@@ -236,12 +247,13 @@ def draw_camera_overlay(view1_path: str | Path, camera_pose: dict[str, Any], lay
         # 桌面四角投影（世界坐标顺序 X, Y, Z）
         table_xz = np.array([[-W / 2, -D / 2], [W / 2, -D / 2], [W / 2, D / 2], [-W / 2, D / 2]])
         table_pts = np.column_stack([table_xz[:, 0], np.zeros(4), table_xz[:, 1]])
-        proj = project_points_world(camera_pose, table_pts)
-        cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
-        for i, p in enumerate(proj):
-            cv2.drawMarker(img, (int(round(p[0])), int(round(p[1]))), (0, 255, 255),
-                           cv2.MARKER_CROSS, 18, 2)
-        if corners_clicked_px is not None:
+        proj = _project_visible(camera_pose, table_pts)
+        if proj is not None:
+            cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
+            for i, p in enumerate(proj):
+                cv2.drawMarker(img, (int(round(p[0])), int(round(p[1]))), (0, 255, 255),
+                               cv2.MARKER_CROSS, 18, 2)
+        if corners_clicked_px is not None and proj is not None:
             cp = np.asarray(corners_clicked_px, dtype=np.float64).reshape(-1, 2)
             for i, p in enumerate(cp):
                 is_completed = bool(completed_corner_indices and i in completed_corner_indices)
@@ -267,19 +279,24 @@ def draw_camera_overlay(view1_path: str | Path, camera_pose: dict[str, Any], lay
             w, d, yaw = obj["width_cm"], obj["depth_cm"], obj["yaw_deg"]
             y0, y1 = obj["base_y_cm"], obj["base_y_cm"] + obj["height_cm"]
             bottom, top = _polyline_3d_box(cx, cz, w, d, yaw, y0, y1)
-            pb = project_points_world(camera_pose, bottom)
-            pt = project_points_world(camera_pose, top)
+            pb = _project_visible(camera_pose, bottom)
+            pt = _project_visible(camera_pose, top)
             col = (0, 255, 0) if not obj.get("needs_review") else (0, 165, 255)
-            cv2.polylines(img, [pb.astype(np.int32)], True, col, 2)
-            cv2.polylines(img, [pt.astype(np.int32)], True, col, 2)
-            for k in range(4):
-                cv2.line(img, (int(pb[k, 0]), int(pb[k, 1])), (int(pt[k, 0]), int(pt[k, 1])), col, 1)
+            if pb is not None:
+                cv2.polylines(img, [pb.astype(np.int32)], True, col, 2)
+            if pt is not None:
+                cv2.polylines(img, [pt.astype(np.int32)], True, col, 2)
             center_top = top.mean(axis=0).reshape(1, 3)
-            pc = project_points_world(camera_pose, center_top)[0]
-            cv2.putText(img, str(obj["id"]), (int(pc[0]) - 10, int(pc[1]) - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 4)
-            cv2.putText(img, str(obj["id"]), (int(pc[0]) - 10, int(pc[1]) - 6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, col, 2)
+            pc_raw = _project_visible(camera_pose, center_top)
+            if pb is not None and pt is not None:
+                for k in range(4):
+                    cv2.line(img, (int(pb[k, 0]), int(pb[k, 1])), (int(pt[k, 0]), int(pt[k, 1])), col, 1)
+            if pc_raw is not None:
+                pc = pc_raw[0]
+                cv2.putText(img, str(obj["id"]), (int(pc[0]) - 10, int(pc[1]) - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 4)
+                cv2.putText(img, str(obj["id"]), (int(pc[0]) - 10, int(pc[1]) - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.62, col, 2)
 
     imwrite_unicode(out_path, img)
 

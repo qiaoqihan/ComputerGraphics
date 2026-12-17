@@ -283,26 +283,6 @@ def make_gradient_side(rgb01: tuple[float, float, float], size: tuple[int, int] 
     return img
 
 
-def make_book_edge_texture(cover_rgb01: tuple[float, float, float],
-                           size: tuple[int, int] = (256, 512)) -> np.ndarray:
-    """平放书本的侧面（书页切口）纹理：中间米白纸页 + 上下封面薄边。"""
-    w, h = size
-    img = make_gradient_side((0.93, 0.92, 0.87), size=(w, h), top_shade=1.02,
-                             bottom_shade=0.86, noise=2.0)
-    # 纸页细层线
-    for i in range(1, 12):
-        y = int(h * i / 12)
-        cv2.line(img, (0, y), (w, y), (196, 192, 180), 1)
-    # 上下封面薄边（侧面厚度方向：图像顶部=书的顶面）
-    band = max(6, int(h * 0.085))
-    cover = np.array(_solid_bgr(cover_rgb01, 0.95), dtype=np.uint8)
-    img[:band, :] = cover
-    img[h - band:, :] = np.array(_solid_bgr(cover_rgb01, 0.72), dtype=np.uint8)
-    # 封面边缘高光线
-    cv2.line(img, (0, band), (w, band), _solid_bgr(cover_rgb01, 1.15), 1)
-    return img
-
-
 def make_page_edge_texture(size: tuple[int, int] = (256, 512)) -> np.ndarray:
     """精装书书页切口纹理：只有米白纸页与细密页层，封面由独立几何板件表现。
 
@@ -957,13 +937,11 @@ def add_cylinder(mesh: ProcMesh, cx: float, y0: float, cz: float, radius: float,
     cb = mesh.add_vertex((cx, y0, cz), (u_c, v_c))
     ct = mesh.add_vertex((cx, y1, cz), (u_c, v_c))
     # 顶盖：center, top_{i+1}, top_i -> +Y
-    base_idx_t = len(mesh.verts)
     top_ring: list[int] = []
     for i in range(segments):
         th = 2.0 * math.pi * i / segments
         top_ring.append(mesh.add_vertex((cx + r * math.cos(th), y1, cz + r * math.sin(th)),
                                         (u_c, v_c)))
-    base_idx_b = len(mesh.verts)
     bot_ring: list[int] = []
     for i in range(segments):
         th = 2.0 * math.pi * i / segments
@@ -1484,6 +1462,16 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
     style = dict(style or {})
     label = label or shape
     shape = shape.lower()
+    # 尺寸防御：非有限/过小的宽深高与半径统一夹到合理下限，避免负半径导致绕序反转或退化
+    dims = dict(dims)
+    for dkey, lo in (("width", 0.2), ("depth", 0.2), ("height", 0.5), ("thickness", 0.2),
+                     ("radius", 0.2), ("r_bottom", 0.2), ("r_top", 0.2)):
+        if dkey in dims and dims[dkey] is not None:
+            try:
+                dv = float(dims[dkey])
+            except (TypeError, ValueError):
+                dv = lo
+            dims[dkey] = max(lo, dv) if math.isfinite(dv) else lo
 
     # ---------------- box / book / phone / tissue_box ----------------
     if shape in ("box", "tissue_box", "book", "phone"):
@@ -1913,9 +1901,14 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         except Exception:
             n_bananas = 2
         n_bananas = max(1, min(4, n_bananas))
+        try:
+            seg_len = max(8, int(style.get("segments_len", 28)))
+            seg_around = max(8, int(style.get("segments_around", 18)))
+        except Exception:
+            seg_len, seg_around = 28, 18
         if n_bananas == 1:
-            add_banana(mesh, w, d, h, segments_len=int(style.get("segments_len", 28)),
-                       segments_around=int(style.get("segments_around", 18)), uv_rect=skin_rect)
+            add_banana(mesh, w, d, h, segments_len=seg_len,
+                       segments_around=seg_around, uv_rect=skin_rect)
         else:
             # 一串 2~3 根香蕉：错位+小角度旋转摆放，再按整体包围盒归一化回目标足迹/
             # 高度，既保留成串轮廓，也保证与检测框/碰撞足迹一致。
@@ -1925,8 +1918,8 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
                        (-0.02, 0.02, 3.0, 0.86, 0.78, 0.88)]
             for dx, dz, yaw, sw, sd, sh in layouts[:n_bananas]:
                 add_banana(tmp, w * sw, d * sd, h * sh,
-                           segments_len=int(style.get("segments_len", 28)),
-                           segments_around=int(style.get("segments_around", 18)),
+                           segments_len=seg_len,
+                           segments_around=seg_around,
                            uv_rect=skin_rect, offset_x=dx * w, offset_z=dz * d, yaw_deg=yaw)
             tv = np.array(tmp.verts, dtype=np.float64)
             vmin, vmax = tv.min(axis=0), tv.max(axis=0)

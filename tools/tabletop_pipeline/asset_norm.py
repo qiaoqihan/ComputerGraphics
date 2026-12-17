@@ -367,6 +367,10 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
     F = np.asarray(mesh.faces, dtype=np.int64).copy()
     UV = getattr(mesh.visual, "uv", None)
     UV = None if UV is None else np.asarray(UV, dtype=np.float64).copy()
+    if UV is not None and len(UV) and str(src_path).lower().endswith(".obj"):
+        # trimesh 按 OBJ 约定返回 v 向上；管线内部统一 v 向下（write_obj 写盘时再翻回 v 向上），
+        # 否则外部 OBJ 资产重导出后 vt 上下镜像。
+        UV[:, 1] = 1.0 - UV[:, 1]
     tex_bgr, has_uv = _extract_texture(mesh)
 
     # 1) 朝上轴转换（支持 auto 自动轴对齐）

@@ -447,7 +447,7 @@ def fit_pose_render_compare(mesh: RenderMesh, obs: RenderObservation,
     d_out = float(mesh.aspect_depth * w_out)
     if d_out > w_out:
         w_out, d_out = d_out, w_out
-        yaw_out = wrap_angle_deg(yaw_out)
+        yaw_out = wrap_angle_deg(yaw_out - 90.0)  # 局部 X 换成原 Z 轴，与 silhouette_fit 约定一致
     metrics = {
         "method": "render_compare",
         "applied": applied,

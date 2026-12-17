@@ -21,7 +21,7 @@ MAX_FACES_DEFAULT = 12000
 
 
 def sanitize_mesh_name(raw: str, fallback: str = "obj") -> str:
-    s = re.sub(r"[^0-9A-Za-z_]+", "_", str(raw)).strip("_")
+    s = re.sub(r"[^0-9A-Za-z_]+", "_", str(raw)).strip("_").lower()
     if not s:
         s = fallback
     if s[0].isdigit():

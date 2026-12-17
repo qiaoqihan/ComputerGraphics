@@ -1938,5 +1938,170 @@ class TestCollisionVolumes(unittest.TestCase):
         self.assertEqual(layout["collisions_remaining"], [])
 
 
+class TestReviewOptimizations(unittest.TestCase):
+    """多智能体审查后的回归：碰撞方向、健壮性、可复现性、校验器与导出契约。"""
+
+    def test_disc_inside_convex_polygon_mtd_direction(self):
+        """圆心在凸多边形内部时 MTD 应指向推出方向（圆盘沿 -n 推出后分离）。"""
+        from tabletop_pipeline.geometry import (CollisionVolume, disc_convex_polygon_overlap,
+                                                _point_in_convex_polygon)
+        sq = np.array([[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]])
+        for poly in (sq, sq[::-1]):
+            self.assertTrue(_point_in_convex_polygon(4.0, 0.0, poly))
+            self.assertFalse(_point_in_convex_polygon(5.5, 5.5, poly))
+            res = disc_convex_polygon_overlap((4.0, 0.0), 1.5, poly)
+            self.assertIsNotNone(res)
+            pen, n = res
+            self.assertAlmostEqual(pen, 2.5, places=6)
+            self.assertTrue(np.allclose(n, (-1.0, 0.0), atol=1e-6), f"n={n}")
+            # 圆盘沿 -n 推出后应分离（圆盘-a 约定：a 沿 -n 推）
+            cx, cz = 4.0 - n[0] * pen, 0.0 - n[1] * pen
+            after = disc_convex_polygon_overlap((cx, cz), 1.5, poly)
+            self.assertTrue(after is None or after[0] < 1e-9)
+        # CollisionVolume: disc(self) vs poly(other) 与反向 poly vs disc 的法向相反、推出后分离
+        hull_local = sq.copy()
+        a = CollisionVolume(shape="disc", cx=4.0, cz=0.0, radius=1.5)
+        b = CollisionVolume(shape="poly", cx=0.0, cz=0.0, hull_local=hull_local)
+        res_ab = a.overlap(b)
+        res_ba = b.overlap(a)
+        self.assertIsNotNone(res_ab)
+        self.assertIsNotNone(res_ba)
+        self.assertTrue(np.allclose(res_ab[1], (-1.0, 0.0), atol=1e-6))
+        self.assertTrue(np.allclose(res_ba[1], (1.0, 0.0), atol=1e-6))
+        moved_a = a.translated(-res_ab[1][0] * res_ab[0], -res_ab[1][1] * res_ab[0])
+        after_ab = moved_a.overlap(b)
+        self.assertTrue(after_ab is None or after_ab[0] < 1e-9)
+
+    def test_homography_degenerate_raises(self):
+        H = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+        with self.assertRaises(ValueError):
+            apply_homography(H, [[0.0, 0.0]])
+        out = apply_homography(np.eye(3), [[3.0, 4.0]])
+        self.assertTrue(np.allclose(out, [[3.0, 4.0]]))
+
+    def test_default_texture_deterministic_across_hashseed(self):
+        """默认纹理种子不能依赖随机的内置 hash（跨进程 / 不同 PYTHONHASHSEED 一致）。"""
+        import os
+        import subprocess
+        import sys
+        code = (
+            "import hashlib, numpy as np;"
+            "from tabletop_pipeline.textures import make_default_texture;"
+            "img = make_default_texture('default', (64, 64));"
+            "print(hashlib.sha1(img.tobytes()).hexdigest())"
+        )
+        root = Path(__file__).resolve().parents[3]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(root / "tools") + os.pathsep + env.get("PYTHONPATH", "")
+        digests = []
+        for seed in ("1", "2"):
+            env["PYTHONHASHSEED"] = seed
+            out = subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip()
+            digests.append(out)
+        self.assertEqual(digests[0], digests[1])
+
+    def test_plank_seam_empty_clean_band_no_nan(self):
+        from tabletop_pipeline.textures import _detect_plank_seams, _apply_plank_seams
+        H, W = 120, 240
+        grain = np.full((H, W, 3), 180, dtype=np.float32)
+        grain[59:62, :, :] = 120.0  # 横向暗缝
+        clean = np.full((H, W), 255, dtype=np.uint8)
+        clean[59:62, :] = 0  # 缝带整段落在非干净区域（无有效列）
+        g2, seams = _detect_plank_seams(grain, clean)
+        self.assertEqual(len(seams), 0)
+        self.assertTrue(np.all(np.isfinite(g2)))
+        self.assertTrue(np.all(np.isfinite(_apply_plank_seams(g2, seams))))
+
+    def test_validate_malformed_obj_and_camera_fields(self):
+        import json
+        import tempfile
+        from tabletop_pipeline.validate import validate_scene_dir
+
+        cam = {"position": [0.0, 8.0, 10.0], "target": [0.0, 0.0, 0.0], "near_plane": 0.5,
+               "far_plane": 50.0, "fov_y_degrees": 50.0, "aspect_ratio": 1.3333}
+        meta = {
+            "camera": cam, "main_camera": cam,
+            "lights": [{"type": "area", "position": [0.0, 10.0, 0.0], "intensity": 200.0, "width": 3.0}],
+            "groups": [{"filename": "00_desk.obj", "metadata": {"name": "desk", "objects_info": {
+                "desk": {"center": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0],
+                         "scaling": [1.0, 1.0, 1.0]}}}}],
+        }
+        good_obj = "o desk\ng desk\nv -5 0 -3\nv 5 0 -3\nv 5 0 3\nv -5 0 3\nf 1 2 3\nf 1 3 4\n"
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            (sd / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+            (sd / "00_desk.obj").write_text(good_obj, encoding="utf-8")
+            rep0 = validate_scene_dir(sd)
+            self.assertTrue(rep0["ok"], rep0.get("errors"))
+            # 畸形 OBJ 行不应让校验器崩溃，而应记录为 error
+            (sd / "00_desk.obj").write_text("o desk\ng desk\nv 1 2\nf 1 2 3\n", encoding="utf-8")
+            rep_bad = validate_scene_dir(sd)
+            self.assertFalse(rep_bad["ok"])
+            self.assertTrue(any("OBJ 解析异常" in e for e in rep_bad["errors"]))
+            # 写回合法 OBJ，修改相机/灯光字段为非法值
+            (sd / "00_desk.obj").write_text(good_obj, encoding="utf-8")
+            bad_meta = json.loads(json.dumps(meta))
+            bad_meta["camera"]["fov_y_degrees"] = 0.0
+            bad_meta["main_camera"]["position"] = [0.0, float("nan"), 0.0]
+            bad_meta["lights"][0]["intensity"] = -5.0
+            (sd / "metadata.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+            rep_bad2 = validate_scene_dir(sd)
+            self.assertFalse(rep_bad2["ok"])
+            joined = "\n".join(rep_bad2["errors"])
+            self.assertIn("fov_y_degrees", joined)
+            self.assertIn("有限数值", joined)
+            self.assertIn("intensity", joined)
+
+    def test_external_obj_uv_v_roundtrip(self):
+        """外部 OBJ 资产（vt 约定 v 向上）重导出后 vt 不应上下镜像。"""
+        from tabletop_pipeline.asset_norm import normalize_asset
+        obj_text = (
+            "o prop\nv 0 0 0\nv 0 4 0\nv 3 0 0\nv 3 4 0\n"
+            "vt 0 0\nvt 0 1\nvt 1 0\nvt 1 1\n"
+            "f 1/1 2/2 3/3\nf 2/2 4/4 3/3\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "prop.obj"
+            src.write_text(obj_text, encoding="utf-8")
+            info = normalize_asset(src, Path(td) / "out", "prop", target_long_cm=10.0, up_axis="Y")
+            out_lines = (Path(td) / "out" / info["obj_file"]).read_text(encoding="utf-8").splitlines()
+            vt_v = [float(ln.split()[2]) for ln in out_lines if ln.startswith("vt ")]
+            self.assertEqual(len(vt_v), 4)
+            for got, want in zip(sorted(vt_v), sorted([0.0, 1.0, 0.0, 1.0])):
+                self.assertAlmostEqual(got, want, places=5)
+            # 首顶点对应的 vt 也保持一致（源 vt0 = (0,0)）
+            self.assertAlmostEqual(vt_v[0], 0.0, places=5)
+
+    def test_camera_degenerate_returns_invalid(self):
+        import cv2
+        from tabletop_pipeline.camera import solve_camera_pose
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "view1.png"
+            cv2.imwrite(str(img), np.zeros((480, 640, 3), dtype=np.uint8))
+            res = solve_camera_pose(img, [[10, 10], [10, 10], [10, 10], [10, 10]],
+                                    [120.0, 60.0], {"focal_35mm": 26.0})
+            self.assertFalse(res["valid"])
+            self.assertTrue(res.get("reason"))
+            self.assertIsNone(res.get("rvec"))
+            res_nan = solve_camera_pose(img, [[float("nan"), 10], [100, 10], [100, 100], [10, 100]],
+                                        [120.0, 60.0], {"focal_35mm": 26.0})
+            self.assertFalse(res_nan["valid"])
+            self.assertEqual(res_nan.get("reason"), "corners_not_finite")
+
+    def test_sanitize_mesh_name_lowercase(self):
+        from tabletop_pipeline.export_scene import sanitize_mesh_name
+        self.assertEqual(sanitize_mesh_name("Laptop_123!"), "laptop_123")
+        self.assertEqual(sanitize_mesh_name("3Box"), "o_3box")
+
+    def test_procedural_radius_guards(self):
+        from tabletop_pipeline.procedural import build_object
+        res = build_object("cylinder", {"radius": -1.0, "height": 10.0})
+        v = np.asarray(res["mesh"].verts)
+        self.assertTrue(np.all(np.isfinite(v)))
+        self.assertGreater(float(np.ptp(v[:, 0])), 0.0)
+        res2 = build_object("vase", {"radius": 0.0, "height": 12.0})
+        self.assertGreater(len(res2["mesh"].faces), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -151,12 +151,20 @@ def pick_box_interactive(img_bgr: np.ndarray, title: str) -> list[float] | None:
 
 def _parse_points(s: str) -> list[list[float]]:
     pts: list[list[float]] = []
-    for part in s.replace("\n", ";").split(";"):
+    for k, part in enumerate(s.replace("\n", ";").split(";")):
         part = part.strip()
         if not part:
             continue
-        a, b = part.replace(",", " ").split()[:2]
-        pts.append([float(a), float(b)])
+        vals = part.replace(",", " ").split()
+        if len(vals) < 2:
+            raise ValueError(f'第 {k + 1} 个点 "{part}" 需要 "x,y" 两个坐标')
+        try:
+            pts.append([float(vals[0]), float(vals[1])])
+        except ValueError as e:
+            raise ValueError(f'第 {k + 1} 个点 "{part}" 含非数值坐标') from e
+    for x, y in pts:
+        if not (np.isfinite(x) and np.isfinite(y)):
+            raise ValueError("点坐标含 NaN/Inf")
     return pts
 
 
@@ -212,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--center", default=None, help='圆心像素 "cx,cy"（配合 --radius 或 --ellipse）')
     sp.add_argument("--radius", type=float, default=None, help="圆形桌面半径（像素，仅正圆俯拍）")
     sp.add_argument("--ellipse", default=None, help='椭圆 "cx,cy,ra,rb,angle_deg"（半轴像素 + 旋转角）')
-    sp.add_argument("--points", default=None, help='桌沿像素点 "x1,y1;x2,y2;..."（≥5 点拟合椭圆）')
+    sp.add_argument("--points", default=None, help='桌沿像素点 "x1,y1;x2,y2;..."（≥3 点，斜拍椭圆建议 ≥5 点）')
 
     sp = sub.add_parser("box", parents=[common], help="交互补标一个物体的 2D 框")
     sp.add_argument("--id", required=True, help="与 objects_spec.json 中 id 对应")
@@ -357,8 +365,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         else:
             bbox = [float(v) for v in args.bbox.replace(" ", ",").split(",") if v != ""]
-            if len(bbox) != 4:
-                raise ValueError("--bbox 需要 4 个数 x1,y1,x2,y2")
+            if len(bbox) != 4 or not all(np.isfinite(v) for v in bbox):
+                raise ValueError("--bbox 需要 4 个有限数值 x1,y1,x2,y2")
+            bbox = [min(bbox[0], bbox[2]), min(bbox[1], bbox[3]),
+                    max(bbox[0], bbox[2]), max(bbox[1], bbox[3])]
         ann["manual_boxes"] = [b for b in ann.get("manual_boxes", []) if b.get("id") != args.id]
         ann["manual_boxes"].append({"id": args.id, "label": args.label or args.id,
                                     "bbox": [round(v, 2) for v in bbox], "source": "manual"})
@@ -440,9 +450,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "eval":
-        xy = [float(v) for v in args.xy.replace(" ", ",").split(",")]
-        xz = [float(v) for v in args.world_xz.replace(" ", ",").split(",")]
-        ann.setdefault("eval_points", []).append({
+        xy = [float(v) for v in args.xy.replace(" ", ",").split(",") if v != ""]
+        xz = [float(v) for v in args.world_xz.replace(" ", ",").split(",") if v != ""]
+        if len(xy) != 2 or len(xz) != 2:
+            raise ValueError("--xy 与 --world-xz 都需要两个数")
+        # 同名点覆盖而非重复追加
+        ann["eval_points"] = [e for e in ann.get("eval_points", []) if e.get("name") != args.name]
+        ann["eval_points"].append({
             "name": args.name, "xy": xy, "world_xz_cm": xz, "y_cm": float(args.y_cm)})
         p = save_annotations(root, scene, ann)
         print(f"已追加 eval_point[{args.name}] -> {p}")

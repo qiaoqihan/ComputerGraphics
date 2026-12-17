@@ -108,16 +108,6 @@ def rotation_matrix_to_euler_zyx(R: np.ndarray) -> tuple[float, float, float]:
     return rx, ry, rz
 
 
-def mean_rgb_of_image(img_bgr: np.ndarray, mask: np.ndarray | None = None) -> tuple[float, float, float]:
-    """OpenCV BGR uint8 -> RGB [0,1] 均值。"""
-    if mask is not None and mask.any():
-        px = img_bgr[mask].astype(np.float32)
-    else:
-        px = img_bgr.reshape(-1, 3).astype(np.float32)
-    b, g, r = px.mean(axis=0) / 255.0
-    return float(r), float(g), float(b)
-
-
 def _world_points(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
                   offsets: np.ndarray | None = None) -> np.ndarray:
     """底面世界坐标点集：默认矩形 4 角；给定 offsets（已含朝向、相对中心的 (dx,dz) 偏移）
@@ -301,14 +291,6 @@ def clamp_inside_circular_table(cx: float, cz: float, width: float, depth: float
         if not moved:
             break
     return x, z, x - cx, z - cz
-
-
-def aabb_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float],
-                 eps: float = 0.0) -> tuple[float, float]:
-    """返回两个 AABB 的重叠量 (ox, oz)（<=0 表示不重叠）。"""
-    ox = min(a[2], b[2]) - max(a[0], b[0]) - eps
-    oz = min(a[3], b[3]) - max(a[1], b[1]) - eps
-    return ox, oz
 
 
 def _obb_axes_radii(yaw_deg: float, width: float, depth: float, axes: list[tuple[float, float]]) -> list[float]:
@@ -518,12 +500,20 @@ def _closest_point_on_segment(px: float, pz: float, ax: float, az: float, bx: fl
 
 
 def _point_in_convex_polygon(px: float, pz: float, poly: np.ndarray) -> bool:
-    """CCW 凸多边形内外测试（所有边左侧即在内）。"""
+    """凸多边形内外测试（与绕序无关：按有符号面积确定内侧方向）。"""
     n = len(poly)
+    if n < 3:
+        return False
+    area2 = 0.0
     for i in range(n):
         ax, az = poly[i]
         bx, bz = poly[(i + 1) % n]
-        if (bx - ax) * (pz - az) - (bz - az) * (px - ax) < -1e-9:
+        area2 += float(ax) * float(bz) - float(bx) * float(az)
+    sgn = 1.0 if area2 >= 0.0 else -1.0
+    for i in range(n):
+        ax, az = poly[i]
+        bx, bz = poly[(i + 1) % n]
+        if sgn * ((bx - ax) * (pz - az) - (bz - az) * (px - ax)) < -1e-9:
             return False
     return True
 
@@ -533,12 +523,18 @@ def disc_convex_polygon_overlap(c: tuple[float, float], r: float,
     """圆盘与凸多边形 MTD（参考 Box2D b2CollidePolygonAndCircle）。
 
     圆心在多边形外：对每条边求最近点，取距离最小者，穿透 = r - 距离；
-    圆心在多边形内：取到各边的最小内距与对应外边法向，穿透 = r + 内距。
+    圆心在多边形内：取到各边的最小内距与对应外边法向，穿透 = r + 内距，
+    法向取外边法向的反向（与 disc_obb_overlap 一致：圆盘沿 -n 推出、多边形沿 +n 推出）。
     返回 (穿透深度, 从圆盘指向多边形的单位法向)。
     """
     poly = np.asarray(poly_world, dtype=np.float64).reshape(-1, 2)
     if len(poly) < 3:
         return None
+    # 统一成 CCW（内部外边法向 / 内外判定都按 CCW 推导）
+    area2 = float(np.dot(poly[:, 0], np.roll(poly[:, 1], -1)) -
+                  np.dot(poly[:, 1], np.roll(poly[:, 0], -1)))
+    if area2 < 0.0:
+        poly = poly[::-1]
     cx, cz = float(c[0]), float(c[1])
     n = len(poly)
     if _point_in_convex_polygon(cx, cz, poly):
@@ -557,7 +553,7 @@ def disc_convex_polygon_overlap(c: tuple[float, float], r: float,
                 best_d, best_n = -d, (nx, nz)
         if not math.isfinite(best_d):
             return None
-        return float(r + best_d), best_n
+        return float(r + best_d), (-best_n[0], -best_n[1])
     best_dist, best_pt = float("inf"), (poly[0, 0], poly[0, 1])
     for i in range(n):
         ax, az = poly[i]
@@ -591,7 +587,7 @@ def clamp_disc_inside_table(cx: float, cz: float, radius: float, table_w: float,
     """把圆盘中心夹入矩形桌面内缩区域，返回 (cx, cz, dx, dz)；放不下时零调整。"""
     hx = float(table_w) / 2.0 - float(margin) - float(radius)
     hz = float(table_d) / 2.0 - float(margin) - float(radius)
-    if hx < 0.0 or hz < 0.0:
+    if hx < -1e-9 or hz < -1e-9:
         return cx, cz, 0.0, 0.0
     nx = min(max(float(cx), -hx), hx)
     nz = min(max(float(cz), -hz), hz)

@@ -102,7 +102,13 @@ def _load_material(scene_dir: Path, obj_path: Path) -> tuple[np.ndarray, np.ndar
         elif parts[0] == "map_Kd" and len(parts) >= 2:
             tp = scene_dir / parts[-1]
             if tp.exists():
-                map_kd = imread_unicode(tp)
+                img = imread_unicode(tp)
+                if img is not None:
+                    if img.ndim == 2:
+                        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                    elif img.shape[2] == 4:
+                        img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+                    map_kd = img
     return kd, map_kd, ks, ns
 
 
@@ -112,8 +118,8 @@ def _srgb_to_linear(c: np.ndarray) -> np.ndarray:
     贴图 / Kd 都是显示参考的 sRGB 值，必须在光照计算前解码到线性空间：
     否则漫反射与高光叠加、能量守恒 (1-F) 和 ACES 色调映射的亮度关系都会失真。
     """
-    c = np.asarray(c, dtype=np.float64)
-    return np.where(c <= 0.04045, c / 12.92, ((np.maximum(c, 0.0) + 0.055) / 1.055) ** 2.4)
+    c = np.clip(np.asarray(c, dtype=np.float64), 0.0, None)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
 
 def _linear_to_srgb(c: np.ndarray) -> np.ndarray:
@@ -672,8 +678,8 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                 u = (w0m * fuv[0, 0] + w1m * fuv[1, 0] + w2m * fuv[2, 0]) / iz_m
                 v = (w0m * fuv[0, 1] + w1m * fuv[1, 1] + w2m * fuv[2, 1]) / iz_m
                 # OBJ 写出时 v 已翻转为向上；图像采样需再翻回向下；双线性采样避免贴图像素锯齿
-                tx = np.clip(u * tw - 0.5, 0.0, tw - 1.001)
-                ty = np.clip((1.0 - v) * th - 0.5, 0.0, th - 1.001)
+                tx = np.clip(u * tw - 0.5, 0.0, max(tw - 1.001, 0.0))
+                ty = np.clip((1.0 - v) * th - 0.5, 0.0, max(th - 1.001, 0.0))
                 ix0 = tx.astype(np.int64)
                 iy0 = ty.astype(np.int64)
                 ix1 = np.minimum(ix0 + 1, tw - 1)

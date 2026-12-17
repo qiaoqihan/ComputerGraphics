@@ -20,42 +20,69 @@ def _parse_mtl(path: Path) -> dict[str, Any]:
             continue
         parts = s.split()
         key = parts[0]
-        if key == "newmtl" and len(parts) >= 2:
-            cur = parts[1]
-            info["materials"].append(cur)
-        elif key == "Kd" and cur and len(parts) >= 4:
-            info["kd"][cur] = [float(v) for v in parts[1:4]]
-        elif key == "Ks" and cur and len(parts) >= 4:
-            info["ks"][cur] = [float(v) for v in parts[1:4]]
-        elif key == "Ns" and cur and len(parts) >= 2:
-            info["ns"][cur] = float(parts[1])
-        elif key == "map_Kd" and cur and len(parts) >= 2:
-            info["map_kd"][cur] = parts[-1]
+        try:
+            if key == "newmtl" and len(parts) >= 2:
+                cur = parts[1]
+                info["materials"].append(cur)
+            elif key == "Kd" and cur and len(parts) >= 4:
+                info["kd"][cur] = [float(v) for v in parts[1:4]]
+            elif key == "Ks" and cur and len(parts) >= 4:
+                info["ks"][cur] = [float(v) for v in parts[1:4]]
+            elif key == "Ns" and cur and len(parts) >= 2:
+                info["ns"][cur] = float(parts[1])
+            elif key == "map_Kd" and cur and len(parts) >= 2:
+                info["map_kd"][cur] = parts[-1]
+        except (ValueError, IndexError):
+            continue
     return info
 
 
 def _parse_obj_bounds(path: Path) -> dict[str, Any]:
     xs, ys, zs = [], [], []
     max_index = 0
+    max_vt_index = 0
     n_v = n_vt = n_f = 0
+    parse_errors: list[str] = []
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
+        for lineno, line in enumerate(f, start=1):
             s = line.strip()
             if s.startswith("v "):
                 parts = s.split()
-                xs.append(float(parts[1])); ys.append(float(parts[2])); zs.append(float(parts[3]))
-                n_v += 1
+                if len(parts) < 4:
+                    parse_errors.append(f"第 {lineno} 行 v 顶点字段不足")
+                    continue
+                try:
+                    xs.append(float(parts[1])); ys.append(float(parts[2])); zs.append(float(parts[3]))
+                    n_v += 1
+                except ValueError:
+                    parse_errors.append(f"第 {lineno} 行 v 顶点非数值")
+                except Exception as e:  # noqa: BLE001
+                    parse_errors.append(f"第 {lineno} 行 v 顶点解析失败: {e}")
             elif s.startswith("vt "):
                 n_vt += 1
+                parts = s.split()
+                if len(parts) < 3:
+                    parse_errors.append(f"第 {lineno} 行 vt 字段不足")
             elif s.startswith("f "):
+                toks = s.split()[1:]
+                if len(toks) < 3:
+                    parse_errors.append(f"第 {lineno} 行面顶点数不足 3")
+                    continue
                 n_f += 1
-                for tok in s.split()[1:]:
-                    a = int(tok.split("/")[0])
-                    max_index = max(max_index, a)
+                for tok in toks:
+                    seg = tok.split("/")
+                    try:
+                        a = int(seg[0])
+                        max_index = max(max_index, a)
+                        if len(seg) >= 2 and seg[1]:
+                            max_vt_index = max(max_vt_index, int(seg[1]))
+                    except ValueError:
+                        parse_errors.append(f"第 {lineno} 行面索引非整数: {tok}")
     bounds = None
     if xs:
         bounds = {"min": [min(xs), min(ys), min(zs)], "max": [max(xs), max(ys), max(zs)]}
-    return {"n_v": n_v, "n_vt": n_vt, "n_f": n_f, "max_index": max_index, "bounds": bounds}
+    return {"n_v": n_v, "n_vt": n_vt, "n_f": n_f, "max_index": max_index,
+            "max_vt_index": max_vt_index, "parse_errors": parse_errors, "bounds": bounds}
 
 
 def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = None,
@@ -80,23 +107,55 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
         for k in ("position", "target", "near_plane", "far_plane", "fov_y_degrees", "aspect_ratio"):
             if k not in cam:
                 errors.append(f"{cam_key} 缺少字段 {k}")
+        for k in ("position", "target"):
+            v = cam.get(k)
+            if isinstance(v, (list, tuple)):
+                if len(v) != 3 or not all(isinstance(x, (int, float)) and math.isfinite(float(x)) for x in v):
+                    errors.append(f"{cam_key} {k} 必须是 3 个有限数值")
+            elif v is not None:
+                errors.append(f"{cam_key} {k} 必须是长度为 3 的数组")
         if "position" in cam and "target" in cam:
-            if np.allclose(cam["position"], cam["target"]):
-                errors.append(f"{cam_key} position 与 target 重合")
-        if cam.get("near_plane", 0) <= 0 or cam.get("far_plane", 0) <= cam.get("near_plane", 0):
-            errors.append(f"{cam_key} near/far 平面不合理")
+            try:
+                if np.allclose(cam["position"], cam["target"]):
+                    errors.append(f"{cam_key} position 与 target 重合")
+            except Exception:
+                pass
+        try:
+            if cam.get("near_plane", 0) <= 0 or cam.get("far_plane", 0) <= cam.get("near_plane", 0):
+                errors.append(f"{cam_key} near/far 平面不合理")
+        except TypeError:
+            errors.append(f"{cam_key} near/far 非数值")
+        fov = cam.get("fov_y_degrees")
+        if fov is not None and not (isinstance(fov, (int, float)) and math.isfinite(float(fov)) and 0.0 < float(fov) < 180.0):
+            errors.append(f"{cam_key} fov_y_degrees 非法 (应在 (0,180) 内): {fov}")
+        asp = cam.get("aspect_ratio")
+        if asp is not None and not (isinstance(asp, (int, float)) and math.isfinite(float(asp)) and float(asp) > 0.0):
+            errors.append(f"{cam_key} aspect_ratio 非法 (应 > 0): {asp}")
     lights = meta.get("lights")
     if not isinstance(lights, list) or len(lights) == 0:
         errors.append("metadata.lights 为空")
     else:
         n_area = 0
         for i, l in enumerate(lights):
+            if not isinstance(l, dict):
+                errors.append(f"lights[{i}] 不是对象")
+                continue
             if "position" not in l or "intensity" not in l:
                 errors.append(f"lights[{i}] 缺少 position/intensity")
+            pos = l.get("position")
+            if pos is not None and (not isinstance(pos, (list, tuple)) or len(pos) != 3
+                                    or not all(isinstance(x, (int, float)) and math.isfinite(float(x)) for x in pos)):
+                errors.append(f"lights[{i}] position 必须是 3 个有限数值")
+            inten = l.get("intensity")
+            if inten is not None and not (isinstance(inten, (int, float)) and math.isfinite(float(inten)) and float(inten) > 0.0):
+                errors.append(f"lights[{i}] intensity 应为正有限数: {inten}")
             if str(l.get("type", "point")) == "area":
                 n_area += 1
-                if "width" not in l or float(l.get("width", 0)) <= 0:
-                    errors.append(f"lights[{i}] 为 area 但缺少合法 width（Dandelion 加载 area 灯需要 width）")
+                try:
+                    if "width" not in l or float(l.get("width", 0)) <= 0:
+                        errors.append(f"lights[{i}] 为 area 但缺少合法 width（Dandelion 加载 area 灯需要 width）")
+                except (TypeError, ValueError):
+                    errors.append(f"lights[{i}] 为 area 但 width 非数值")
         if n_area == 0:
             warnings.append("lights 中没有 AreaLight；Dandelion 软光栅会退回第一个点光源做阴影，阴影质量一般")
 
@@ -125,8 +184,12 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
             continue
         basic = read_obj_basic(obj_path)
         parsed = _parse_obj_bounds(obj_path)
+        for pe in parsed.get("parse_errors", []):
+            errors.append(f"{fname}: OBJ 解析异常: {pe}")
         total_faces += parsed["n_f"]
         total_objects += len(objects_info)
+        if len(objects_info) != 1:
+            warnings.append(f"{fname}: 单文件包含 {len(objects_info)} 个网格（本管线约定每个 OBJ 一个网格）")
         for mesh_name, oinfo in objects_info.items():
             if mesh_name in seen_mesh_names:
                 errors.append(f"mesh 名重复: {mesh_name}")
@@ -134,8 +197,6 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
             if mesh_name not in basic["names"]:
                 errors.append(f"{fname}: OBJ 的 o/g 名称 {basic['names']} 不包含 metadata 键 '{mesh_name}'"
                               "（Dandelion 按 Assimp 网格名查 objects_info，会直接抛异常）")
-            if len(objects_info) != 1:
-                warnings.append(f"{fname}: 单文件包含 {len(objects_info)} 个网格（本管线约定每个 OBJ 一个网格）")
             # 字段完整性/四元数单位长度
             for k, ln in (("center", 3), ("scaling", 3), ("rotation", 4)):
                 if k not in oinfo or len(oinfo[k]) != ln:
@@ -147,6 +208,8 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
                 nq = math.sqrt(sum(float(v) ** 2 for v in rot))
                 if abs(nq - 1.0) > 1e-3:
                     errors.append(f"{fname}:{mesh_name} rotation 四元数未归一化 (norm={nq:.4f})")
+                elif max(abs(float(rot[0])), abs(float(rot[2]))) > 1e-3:
+                    errors.append(f"{fname}:{mesh_name} rotation 不是纯 yaw 四元数 (x={rot[0]}, z={rot[2]})")
             if oinfo.get("scaling") is not None:
                 if any(abs(float(v) - 1.0) > 1e-6 for v in oinfo["scaling"]):
                     warnings.append(f"{fname}:{mesh_name} scaling 不为 [1,1,1]（本管线几何已烘入尺度）")
@@ -168,6 +231,8 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
                         errors.append(f"{fname}: 桌面顶面不在 y=0（max_y={b['max'][1]:.4f} 单位）")
         if parsed["max_index"] > parsed["n_v"]:
             errors.append(f"{fname}: 面索引越界 (max={parsed['max_index']}, n_v={parsed['n_v']})")
+        if parsed.get("max_vt_index", 0) > parsed["n_vt"]:
+            errors.append(f"{fname}: UV 索引越界 (max={parsed['max_vt_index']}, n_vt={parsed['n_vt']})")
         if parsed["n_f"] == 0:
             errors.append(f"{fname}: 没有三角面")
         # 材质与贴图

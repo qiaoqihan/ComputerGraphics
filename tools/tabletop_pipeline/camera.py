@@ -139,12 +139,35 @@ def _camera_look_and_axes(R: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nda
     return look / np.linalg.norm(look), right / np.linalg.norm(right), up / np.linalg.norm(up)
 
 
+def _invalid_camera_pose(view1_path: str | Path, intr: dict[str, Any], reason: str) -> dict[str, Any]:
+    """标定失败时的结构化无效位姿（调用方据此回退默认相机，不继续导出）。"""
+    return {
+        "image_path": str(view1_path),
+        "image_size": [intr["width"], intr["height"]],
+        "intrinsics": {k: v for k, v in intr.items() if k not in ("K",)},
+        "K": intr["K"],
+        "rvec": None,
+        "tvec": None,
+        "camera_metadata": None,
+        "reprojection_mean_px": None,
+        "reprojection_rmse_px": None,
+        "reprojection_max_px": None,
+        "corner_errors_px": [],
+        "eval_points": [],
+        "eval_mean_px": None,
+        "eval_max_px": None,
+        "valid": False,
+        "reason": reason,
+    }
+
+
 def solve_camera_pose(view1_path: str | Path, corners_px: np.ndarray | list, table_cm: list[float],
                       camera_cfg: dict | None = None,
                       eval_points: list[dict] | None = None) -> dict[str, Any]:
     """由 view1 中桌面四角像素（左上/后左、右上/后右、右下/前右、左下/前左）求相机位姿。
 
     相机初始假定位于 +Z 一侧（主视角），若求出的解相机在 -Z 一侧会被视为无效解。
+    求解失败返回带 valid=False / reason 的结构化结果，不抛异常。
     """
     from .homography import table_world_corners_cm
 
@@ -152,6 +175,8 @@ def solve_camera_pose(view1_path: str | Path, corners_px: np.ndarray | list, tab
     W, H = intr["width"], intr["height"]
     K = intr["K"]
     corners2d = np.asarray(corners_px, dtype=np.float64).reshape(4, 2)
+    if not np.all(np.isfinite(corners2d)):
+        return _invalid_camera_pose(view1_path, intr, "corners_not_finite")
 
     table_xz = table_world_corners_cm(table_cm)  # 4x2
     # 注意：桌面平面是 y=0，世界坐标顺序为 (X, Y, Z)
@@ -168,16 +193,24 @@ def solve_camera_pose(view1_path: str | Path, corners_px: np.ndarray | list, tab
     except Exception:
         solutions = []
     if not solutions:
-        ok, rv, tv = cv2.solvePnP(objp, corners2d, K, None, flags=cv2.SOLVEPNP_ITERATIVE)
-        if ok:
-            solutions.append((rv, tv))
+        try:
+            ok, rv, tv = cv2.solvePnP(objp, corners2d, K, None, flags=cv2.SOLVEPNP_ITERATIVE)
+            if ok:
+                solutions.append((np.asarray(rv, dtype=np.float64).reshape(3, 1),
+                                  np.asarray(tv, dtype=np.float64).reshape(3, 1)))
+        except Exception:
+            solutions = []
 
     best = None
     candidates = []
     for rv, tv in solutions:
+        if not (np.all(np.isfinite(rv)) and np.all(np.isfinite(tv))):
+            continue  # 退化角点可能让求解器返回 NaN 解，直接丢弃
         R, _ = cv2.Rodrigues(rv)
         C = (-R.T @ tv).reshape(3)
         mean_err, per_err = _reproj_error_px(objp, corners2d, rv, tv, K)
+        if not (np.all(np.isfinite(R)) and np.all(np.isfinite(C)) and np.isfinite(mean_err)):
+            continue
         look, _, _ = _camera_look_and_axes(R)
         valid = bool(C[1] > 1.0 and look[1] < -1e-4)  # 相机在桌面上方且俯视
         # 主视角相机应位于 +Z 一侧（允许斜角拍摄时 |z| 较小）
@@ -188,6 +221,8 @@ def solve_camera_pose(view1_path: str | Path, corners_px: np.ndarray | list, tab
             "mean_err": mean_err, "per_err": per_err, "valid": valid,
             "score": score,
         })
+    if not candidates:
+        return _invalid_camera_pose(view1_path, intr, "pnp_failed")
     best = min(candidates, key=lambda c: c["score"])
 
     rv, tv, R, C = best["rvec"], best["tvec"], best["R"], best["C"]
@@ -285,6 +320,7 @@ def solve_camera_pose(view1_path: str | Path, corners_px: np.ndarray | list, tab
         "roll_error_deg": roll_error,
         "camera_in_front_of_table": bool(C[2] > 0),
         "valid": bool(best["valid"]),
+        "reason": "" if best["valid"] else "pose_not_above_table",
     }
 
 

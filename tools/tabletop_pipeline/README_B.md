@@ -358,17 +358,17 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 * **tissue\_box**：顶面自动画抽纸开口椭圆，并从开口长出两层双面褶皱纸巾曲面（`add_tissue_sheet`，约 376 面），解决纯盒子辨识度低的问题。
 
-* **mouse**（`mouse` 形状）：超椭圆平面轮廓（指数 2.6）+ 前低后高圆顶，顶面 UV 用平面投影与俯拍裁图对齐（TL=(-x,-z)），前部加独立滚轮圆柱；默认顶面纹理含左右键分缝、滚轮槽、掌心高光；约 1032 面。
+* **mouse**（`mouse` 形状）：超椭圆平面轮廓（指数 2.6）+ 前低后高圆顶，顶面 UV 用平面投影与俯拍裁图对齐（TL=(-x,-z)），前部加独立滚轮圆柱；默认顶面纹理含左右键分缝、滚轮槽、掌心高光；1608 面。
 
 * **monitor**：底座（倒角盒）+ 背面支架立柱 + 后倾屏幕面板（内嵌屏幕纹理 + 四周边框条 + 背板 / 薄边，108 面）；默认屏幕为 16:9 程序化桌面（`textures.screen` 可替换实拍 / 截图）。**屏幕 / 底座尺寸解耦（参考 TabletopGen 尺寸轴思路）**：俯视足迹常只覆盖底座（屏幕近乎竖直、顶视投影窄），屏幕宽度由屏幕区高度 × `screen_aspect`（默认 16:9）推导或用 `screen_width_cm` 覆盖；底座尺寸 `min(0.90·footprint_w, 0.56·screen_w) × min(0.88·footprint_d, 0.46·screen_w)`，使底座留在碰撞足迹内、屏幕按真实画幅展开。
 
 * **keyboard**：倒角底座 + **67 个 3D 键帽**（与 15×5 键盘纹理同一分数网格，含 9 列宽空格键），键帽顶面 UV 直接采样键盘纹理对应格，立体键帽在 Dandelion 纯色模式下也能看出键盘结构；714 面。
 
-* **plant**：圆台花盆 + 加厚盆沿 + 盆土圆盘 + **15 片双面拱形叶片（9 片外层舒展大叶 + 6 片内层近直立小叶，7×3 网格、中央叶脉纹理、沿高度抛物线弯曲下垂）**；叶片主色从俯拍裁图的绿色像素聚类估计；1524 面。
+* **plant**：圆台花盆 + 加厚盆沿 + 盆土圆盘 + **15 片双面拱形叶片（9 片外层舒展大叶 + 6 片内层近直立小叶，7×3 网格、中央叶脉纹理、沿高度抛物线弯曲下垂）**；叶片主色从俯拍裁图的绿色像素聚类估计；3168 面。
 
 * **book（精装硬壳书）**：由上下两块有悬挑的硬封面（`add_hardcover_book`，最上层保留整幅实拍封面贴图）、在 X/+Z 三个自由边内缩约 0.3\~0.4 cm 的书芯纸页块（`make_page_edge_texture` 细密页层线 + 端部遮蔽压暗）以及 -Z 侧沿 X 拉伸的半椭圆圆弧书脊（共享顶点平滑法线、`make_book_spine_texture` 圆柱明暗与压痕线）组成；圆弧最外端在 `depth/2` 足迹内；单本 156 面。
 
-* **banana**：默认生成 **一串 2 根**（`banana_count` 可调 1\~4）错位、小角度旋转的月牙管状网格（每根 **28 段 × 18 边**，截面椭圆随长度收尖、底面贴桌），再按整体包围盒归一化到检测足迹与高度；纹理沿长度两端褐 / 青、中间黄色，带纵向果棱；单根约 1012 面、双根 2088 面。
+* **banana**：默认生成 **一串 2 根**（`banana_count` 可调 1\~4）错位、小角度旋转的月牙管状网格（每根 **28 段 × 18 边**，截面椭圆随长度收尖、底面贴桌），再按整体包围盒归一化到检测足迹与高度；纹理沿长度两端褐 / 青、中间黄色，带纵向果棱；单根 1044 面、双根 2088 面。
 
 * **drawer\_box（三层塑料收纳盒）**：`make_drawer_side_texture` 按层填色（上层浅奶油金、中下层橙红，来自顶面实拍色 + `body_rgb`，可用 `style.layer_colors` 覆盖）并画层间压暗缝；`make_drawer_front_texture` 做每层独立近平面板（小幅凸出 0.22\~0.32 cm、倒角圆润），**面板带贴近实拍的小方形白色标签 / 拉手**（约 0.085・w × 0.32・panel\_h，位于面板上沿居中）；顶面用实拍 `quad:boxes_top` 浅色顶板；默认高 13.0 cm，三层共 308 面。
 
@@ -376,7 +376,7 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 * **桌面纹理去残影（**`synthesize_clean_tabletop`**）**：实拍校正俯视图里桌面本身印着物体 / 阴影，3D 物体因视差和尺寸差盖不严时会出现 "瓶子底下的黑印"" 花盆旁的绿斑 " 等鬼影。参考 TabletopGen 的物体移除思路：① `build_tabletop_cleanup_mask` 合并 YOLO 实例 mask、人工框 / 轮廓、`texture_quads` 与布局足迹→校正图像素掩膜；对低饱和浅色桌面再用高饱和 / 暗色像素连通域补充漏框（深色高饱和木纹则只用几何掩膜）；② **木纹高频层用 Efros-Freeman Image Quilting（**`_quilt_wood_grain`**）**：在腐蚀后的干净掩膜内枚举可放块的源位置，每次随机抽 96 个候选块（允许随机水平 / 竖直翻转、均值归零），按左 / 上重叠区 SSD 选最优块，再用动态规划最小误差边界切割（`_min_cut_vertical`，1.5px 羽化）缝合，避免镜像平铺的明显周期与对称重复；块默认 18×9 cm、重叠 1/6；③ **横向拼板缝结构层（**`_detect_plank_seams`**/**`_apply_plank_seams`**）**：按行取干净像素的高频亮度中位数，检测宽度 1\~8px 且整行偏暗 >12（8-bit）的强拼板缝，从木纹样本库中剥离并在拼接完成后按原位置连续重绘，避免非平稳直线结构在块边界被切断成虚线；实拍无明显缝线时该层自动为空；④ 用稳健四次多项式曲面（Huber 迭代重加权）拟合原桌面低频木色 / 照明渐变，与合成木纹叠加输出干净桌面贴图；干净木面不足 / 物体占满整桌时自动回退镜像平铺或原图。过程图额外输出 `01b_desk_texture_clean.jpg` 与 `01c_desk_texture_mask.jpg`。
 
-* **mug**：外壁 + 内腔（反向绕序法线朝内）+ 杯口圆环 + 独立圆弧把手（圆管截面）；陶瓷釉色渐变纹理；416 面。
+* **mug**：外壁 + 内腔（反向绕序法线朝内）+ 杯口圆环 + 独立圆弧把手（圆管截面）；陶瓷釉色渐变纹理；704 面。
 
 * **曲面边界与预览平滑**：花瓶 / 内腔使用 `smooth_profile`（Catmull-Rom 3 次细分）与 48 段环向分段（3936 面）；盆栽花盆 40 段、叶片网格外层 10×5 / 内层 8×5（3168 面）；鼠标 48×16 环（1608 面）；马克杯 48 段 + 16×10 把手管；纸巾曲面 10×8/8×7。`preview.py` 采用 2×2 超采样到 2400×1600 再 `INTER_AREA` 下采样，同时用共享顶点法线插值做平滑着色、透视校正双线性纹理采样，减轻圆弧 / 斜边锯齿与曲面折面感。
 
@@ -384,7 +384,7 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 * **带实例 mask 的顶面贴图清理**：`layout.py` 把 YOLO 实例 mask 经单应映射为 `mask_polygon_world` 写入布局条目；`export_scene.py` 传给 `crop_oriented_top_texture`：在 rectified 空间栅格化并 warp 到纹理空间；用深腐蚀核心区估计物体主色，把 mask 边缘带内明显偏离主色的像素（如鼠标周围圈入的浅色桌面 / 手指）一并剔除；mask 外用 Telea inpaint 沿边界补全，远离边界处逐渐收敛到核心均值色，避免框角残留木纹 / 白边。
 
-* **vase**：旋转体花瓶 / 瓶类（圈足→鼓腹→收肩→收颈→翻口 10 点轮廓 + 内腔反向旋转面 + 口沿环面 + 内底封口，960 面）；`make_vase_texture` 加口沿 / 底足压暗和两道釉线；半径限制为 `≤0.58·height` 保持细高比例，避免 2D 框偏宽导致扁平巨盆；瓶身主色从顶面裁图估计。
+* **vase**：旋转体花瓶 / 瓶类（圈足→鼓腹→收肩→收颈→翻口 10 点轮廓 + 内腔反向旋转面 + 口沿环面 + 内底封口，3936 面）；`make_vase_texture` 加口沿 / 底足压暗和两道釉线；半径限制为 `≤0.58·height` 保持细高比例，避免 2D 框偏宽导致扁平巨盆；瓶身主色从顶面裁图估计。
 
 * **无 mask 人工补标的桌面背景清理**：`estimate_table_background_lab` 对整张校正俯视图做 k-means 取占比最大的 Lab 主色（桌面木色）及其 90 分位容差；`clean_table_background` 在顶面裁剪中把与裁剪边界连通、Lab 色差小于容差的像素判为桌面背景，核心腐蚀后取物体主色，用 `_fill_outside_mask`（Telea inpaint + 远处核心色收敛 + 羽化）补全；满幅物体自动跳过，另有四角均匀纯色兜底 `clean_uniform_border_background`。
 
@@ -396,7 +396,7 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 
 
-* 读入 OBJ/GLB/PLY（trimesh）；`up_axis:"Z"` 时左乘 `[[1,0,0],[0,0,-1],[0,1,0]]` 转 Y-up；`up_axis:"AUTO"` 时参考 TabletopGen `final_xy_alignment`：`enumerate_y_up_rotations` 枚举 24 个 Y-up 右手旋转（6 个向上轴 × 4 个绕 Y 朝向），若目标尺寸 `(width, depth, height)` 可用，则按语义匹配长 / 深 / 高轴（允许 X/Z 互换、不允许高度轴错配，并惩罚负轴翻转避免倒置）；无目标尺寸时薄物体（最大 / 最小轴比 >5）把最小轴朝上，否则保持 +Y 且 XZ 长边沿 X；结果在 `axis_alignment` 与布局 / 导出报告中记录。再绕 Y 旋转 `asset_yaw_offset_deg` 对齐 “正面朝 +Z”。
+* 读入 OBJ/GLB/PLY（trimesh）；OBJ 资产的 `vt` 按 OBJ 约定为 v 向上，读入后转换为管线内部 v 向下（写出 OBJ 时再翻回 v 向上，重导出保持原 `vt` 不变）；`up_axis:"Z"` 时左乘 `[[1,0,0],[0,0,-1],[0,1,0]]` 转 Y-up；`up_axis:"AUTO"` 时参考 TabletopGen `final_xy_alignment`：`enumerate_y_up_rotations` 枚举 24 个 Y-up 右手旋转（6 个向上轴 × 4 个绕 Y 朝向），若目标尺寸 `(width, depth, height)` 可用，则按语义匹配长 / 深 / 高轴（允许 X/Z 互换、不允许高度轴错配，并惩罚负轴翻转避免倒置）；无目标尺寸时薄物体（最大 / 最小轴比 >5）把最小轴朝上，否则保持 +Y 且 XZ 长边沿 X；结果在 `axis_alignment` 与布局 / 导出报告中记录。再绕 Y 旋转 `asset_yaw_offset_deg` 对齐 “正面朝 +Z”。
 
 * 清理零面积面；若面数 > `max_faces`（默认 12000，spec 可覆盖）：
 
@@ -496,7 +496,7 @@ $env:PYTHONPATH = 'D:\Documents\ComputerGraphics\TabletopHW\tools'
 
 8. **交互 GUI 环境要求**：`annotate corners/box/quad` 基于 OpenCV highgui，需本机桌面会话运行；无 GUI 时全部可用 `set-corners/add-box/set-quad` 非交互命令。
 
-9. `layout.py`**&#x20;的&#x20;**`needs_review`：表示该物体来自占位 / 兜底或补标反解，或防碰撞移动 >1.5 cm，需要人看 `03_layout_topview.png` 确认；最终 `validation.ok=False` 时 `build` 返回码 2，不要带病交付。
+9. `layout.py`**&#x20;的&#x20;**`needs_review`：表示该物体来自占位 / 规格兜底 / 单视图底面反投影（`placeholder` / `fallback` / `view1_base_polygon`），或防碰撞 / 边界移动 >1.5 cm，需要人看 `03_layout_topview.png` 确认；最终 `validation.ok=False` 时 `build` 返回码 2，不要带病交付。
 
 10. **圆形桌面方位角与椭圆标注**：圆桌绕 Y 轴对称，单张圆桌边界椭圆无法唯一确定 view1 相机绕桌心的方位（以及俯拍相机在图像上下方向的一侧）。管线约定 view1 从俯拍图下边缘（+Z 前侧）看，默认 `azimuth_deg=0`；若实际从斜侧拍摄，请在 annotations 或 spec 写 `view1_camera_azimuth_deg`（俯拍对应 `top_camera_azimuth_deg`）。椭圆桌沿标注应点在桌面顶面外缘（不是桌板下沿 / 厚边），点尽量均匀覆盖 8~12 点；极接近正圆的俯拍（半轴接近相等）位姿反解会出现倾斜方向和倾角退化，此时自动回退仿射椭圆归一化，对圆周仍精确但对圆内高物体有轻微透视误差，建议俯拍尽量摆正或保证椭圆长短轴差异清晰。
 
