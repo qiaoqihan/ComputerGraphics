@@ -215,6 +215,24 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
         if layout.get("collisions_remaining"):
             for c in layout["collisions_remaining"]:
                 errors.append(f"布局仍有碰撞: {c}")
+        # 形状感知碰撞体自检：圆盘半径与碰撞足迹一致 / 凸包多边形顶点完整 / 类型合法
+        for e in layout.get("objects", []) or []:
+            cs = e.get("collision_shape")
+            eid = e.get("id")
+            if cs == "disc":
+                r = e.get("collision_radius_cm")
+                cw = float(e.get("collision_width_cm", 0.0))
+                cd = float(e.get("collision_depth_cm", 0.0))
+                if r is None or not math.isfinite(float(r)) or float(r) <= 0.0 \
+                        or abs(2.0 * float(r) - cw) > 0.05 or abs(2.0 * float(r) - cd) > 0.05:
+                    errors.append(f"{eid}: 圆盘碰撞体半径与 collision_width/depth 不一致 (r={r}, {cw}x{cd})")
+            elif cs == "poly":
+                pg = e.get("collision_polygon_cm") or []
+                ok = len(pg) >= 3 and all(len(pt) == 2 and all(math.isfinite(float(v)) for v in pt) for pt in pg)
+                if not ok:
+                    errors.append(f"{eid}: 凸多边形碰撞体顶点缺失或非法 (n={len(pg)})")
+            elif cs not in (None, "rect"):
+                errors.append(f"{eid}: 未知 collision_shape={cs}")
     if expected_objects is not None and total_objects != expected_objects:
         errors.append(f"场景对象数 {total_objects} != 预期 {expected_objects}")
 

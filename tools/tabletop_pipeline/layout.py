@@ -17,15 +17,11 @@ import numpy as np
 
 from .asset_norm import inspect_asset_dims
 from .geometry import (
+    CollisionVolume,
     OrientedFootprint,
-    clamp_inside_circular_table,
-    clamp_inside_rounded_table,
-    clamp_inside_table,
-    footprint_aabb,
-    footprint_inside_circle,
-    footprint_inside_rounded_table,
+    convex_hull_2d,
     norm_angle_90,
-    obb_overlap,
+    simplify_convex_polygon,
     wrap_angle_deg,
 )
 from .circle_table import resolve_table_geometry
@@ -175,6 +171,34 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
     h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 5.0))
     dims["height"] = h
     return h, dims
+
+
+def _procedural_footprint_hull(shape: str, proc_dims: dict[str, Any], obj: dict[str, Any],
+                               width: float, depth: float, height_cm: float) -> np.ndarray | None:
+    """用程序化网格的 XZ 正交投影凸包作为弯曲物体的碰撞体（相对物体中心的局部 (x,z)，cm）。
+
+    香蕉（弯月）、鼠标（超椭圆）、椭球等轮廓的凸包明显小于外接矩形 OBB：例如双根香蕉
+    串的凸包只有外接框的约 59% 面积，用凸包做碰撞检测才能让相邻物体贴近其内凹一侧。
+    构建参数与 export_scene 一致（同一 proc_dims），失败时返回 None 回退矩形 OBB。
+    """
+    try:
+        dims: dict[str, Any] = dict(proc_dims)
+        dims.setdefault("width", float(width))
+        dims.setdefault("depth", float(depth))
+        dims.setdefault("height", float(height_cm))
+        if shape == "banana":
+            dims["banana_count"] = int(proc_dims.get("banana_count", obj.get("banana_count", 2)))
+        built = build_object(shape, dims)
+        verts = np.asarray(built["mesh"].verts, dtype=np.float64)
+        if verts.size == 0:
+            return None
+        hull = convex_hull_2d(verts[:, [0, 2]])
+        hull = simplify_convex_polygon(hull, tol_cm=0.12)
+        if len(hull) < 3:
+            return None
+        return hull
+    except Exception:
+        return None
 
 
 def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
@@ -509,6 +533,9 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 fp.width = fp.depth = diameter
                 proc_dims["width"] = diameter
                 proc_dims["depth"] = diameter
+            if shape == "banana":
+                # 串香蕉根数写入 proc_dims，使导出几何、轮廓拟合与碰撞凸包使用同一参数
+                proc_dims["banana_count"] = max(1, min(4, int(obj.get("banana_count", 2))))
 
         # 外部资产 + 实例掩膜 + 校正俯视图：用 TabletopGen 风格渲染-对比细化 yaw/尺度/中心
         if (external and asset_path is not None and silhouette_poly_world is not None
@@ -537,12 +564,26 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             except Exception:
                 render_fit_info = None
 
-        # 碰撞/边界使用的有效底座足迹：
-        # - 盆栽叶片可自然探出，只按花盆底座（与程序化花盆半径一致）参与碰撞与贴边；
-        # - 显示器屏幕近乎竖直，俯视框常被屏幕/支架视差拉大，碰撞几何只采用底座/支架尺寸。
+        # 碰撞/边界使用的有效碰撞体积（形状感知凸碰撞体，沿 [base_y, top_y] 高度区间拉伸）：
+        # - "disc"：圆形容器（cylinder/mug/vase）按圆直径、盆栽按花盆底座，用圆盘精确检测，
+        #   不再用外接正方形 OBB（斜向会多占 41% 半径、把邻近物体推得过远）；
+        # - "poly"：香蕉 / 鼠标 / 椭球等弯曲轮廓，用程序化网格 XZ 投影凸包多边形（贴合真实轮廓）；
+        # - "rect"：其余盒状物体（含显示器底座 / 外部资产）用有向矩形 OBB。
+        # 另外盆栽叶片可自然探出，只按花盆底座参与碰撞与贴边；显示器屏幕近乎竖直，俯视框
+        # 常被屏幕 / 支架视差拉大，碰撞几何只采用底座 / 支架尺寸。
+        collision_shape = "rect"
+        collision_radius = 0.0
+        collision_hull: np.ndarray | None = None
         if not external and shape == "plant":
             pot_d = max(2.0, 0.56 * min(fp.width, fp.depth))
             collision_w, collision_d = pot_d, pot_d
+            collision_shape = "disc"
+            collision_radius = 0.5 * pot_d
+        elif not external and shape in ("cylinder", "mug", "vase"):
+            # 上方已把 fp.width = fp.depth 统一成圆直径
+            collision_w, collision_d = fp.width, fp.depth
+            collision_shape = "disc"
+            collision_radius = 0.5 * fp.width
         elif not external and shape == "monitor":
             aspect = float(proc_dims.get("screen_aspect", 16.0 / 9.0))
             tilt = math.radians(float(proc_dims.get("screen_tilt_deg", 6.0)))
@@ -554,6 +595,15 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 sw = max(0.55 * panel_h, min(2.8 * panel_h, panel_h * aspect))
             collision_w = max(2.0, min(fp.width * 0.90, 0.56 * sw))
             collision_d = max(2.0, min(fp.depth * 0.88, 0.46 * sw))
+        elif not external and shape in ("banana", "mouse", "ellipsoid"):
+            hull = _procedural_footprint_hull(shape, proc_dims, obj, fp.width, fp.depth, height_cm)
+            if hull is not None:
+                collision_shape = "poly"
+                collision_hull = hull
+                collision_w = float(hull[:, 0].max() - hull[:, 0].min())
+                collision_d = float(hull[:, 1].max() - hull[:, 1].min())
+            else:
+                collision_w, collision_d = fp.width, fp.depth
         else:
             collision_w, collision_d = fp.width, fp.depth
 
@@ -577,6 +627,10 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             "depth_cm": float(fp.depth),
             "collision_width_cm": float(collision_w),
             "collision_depth_cm": float(collision_d),
+            "collision_shape": collision_shape,
+            "collision_radius_cm": float(collision_radius) if collision_shape == "disc" else None,
+            "collision_polygon_cm": (np.round(collision_hull, 3).tolist()
+                                     if collision_shape == "poly" and collision_hull is not None else None),
             "yaw_deg": float(fp.yaw_deg),
             "footprint_source": fp.source,
             "measured_from": measured_from,
@@ -650,26 +704,41 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
 
     adjusted: dict[str, list[float]] = {e["id"]: [0.0, 0.0] for e in entries}
 
-    # ---------- 边界夹取 + 同层 AABB 防碰撞 ----------
+    def _volume_of(e: dict[str, Any], dx: float = 0.0, dz: float = 0.0) -> CollisionVolume:
+        """按物体当前中心（可叠加候选平移）构造形状感知碰撞体（圆盘 / 凸包多边形 / 矩形 OBB）。"""
+        cs = str(e.get("collision_shape") or "rect")
+        cx = float(e["center_xz_cm"][0]) + dx
+        cz = float(e["center_xz_cm"][1]) + dz
+        yaw = float(e["yaw_deg"])
+        if cs == "disc":
+            r = e.get("collision_radius_cm")
+            r = 0.5 * float(e["collision_width_cm"]) if r is None else float(r)
+            return CollisionVolume(shape="disc", cx=cx, cz=cz, width=2.0 * r, depth=2.0 * r,
+                                   yaw_deg=yaw, radius=r)
+        if cs == "poly" and e.get("collision_polygon_cm"):
+            hull = np.asarray(e["collision_polygon_cm"], dtype=np.float64).reshape(-1, 2)
+            return CollisionVolume(shape="poly", cx=cx, cz=cz,
+                                   width=float(e["collision_width_cm"]),
+                                   depth=float(e["collision_depth_cm"]), yaw_deg=yaw, hull_local=hull)
+        return CollisionVolume(shape="rect", cx=cx, cz=cz, width=float(e["collision_width_cm"]),
+                               depth=float(e["collision_depth_cm"]), yaw_deg=yaw)
+
+    def _inside(e: dict[str, Any], dx: float = 0.0, dz: float = 0.0) -> bool:
+        return _volume_of(e, dx, dz).inside_table(table_shape, W, D, table_corner_radius, table_margin_cm)
+
+    # ---------- 边界夹取 + 同层碰撞体防碰撞 ----------
     for _it in range(max_iters):
         changed = False
         # 1) 边界
         for e in entries:
             cx, cz = e["center_xz_cm"]
-            if table_shape == "circle":
-                nx, nz, dx, dz = clamp_inside_circular_table(
-                    cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                    W, margin=table_margin_cm)
-            elif table_corner_radius > 1e-6:
-                nx, nz, dx, dz = clamp_inside_rounded_table(
-                    cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                    W, D, table_corner_radius, margin=table_margin_cm)
-            else:
-                nx, nz, dx, dz = clamp_inside_table(
-                    cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                    W, D, margin=table_margin_cm)
+            vol = _volume_of(e)
+            dmg_txt = (f"圆盘碰撞体直径 {e['collision_width_cm']:.1f}cm"
+                       if e.get("collision_shape") == "disc"
+                       else f"底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm")
+            nx, nz, dx, dz = vol.clamp_inside_table(table_shape, W, D, table_corner_radius, table_margin_cm)
             if abs(dx) <= 1e-6 and abs(dz) <= 1e-6:
-                # 底面比桌面还大（如错误标注/视差导致），clamp 会跳过；
+                # 碰撞体比桌面还大（如错误标注/视差导致），clamp 会跳过；
                 # 至少把中心夹回桌面可用区域内，避免物体被推到桌面外。
                 if table_shape == "circle":
                     limr = max(0.0, W / 2.0 - table_margin_cm)
@@ -690,43 +759,20 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                     if _it == 0:
                         shape_txt = "圆形桌面可用范围" if table_shape == "circle" else "桌面可用范围"
                         warnings.append(
-                            f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm 超出{shape_txt}，"
+                            f"{e['id']}: {dmg_txt} 超出{shape_txt}，"
                             "无法完全置于桌面内，请检查 2D 框/尺寸是否包含物体高度造成的视差")
-                elif _it == 0 and table_shape == "circle" and not footprint_inside_circle(
-                        cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                        W, table_margin_cm):
-                    warnings.append(
-                        f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm "
-                        "外接圆超出圆形桌面可用直径，无法完全置于桌面内，请检查标注 / 尺寸")
-                elif (_it == 0 and table_corner_radius > 1e-6
-                      and not footprint_inside_rounded_table(
-                          cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                          W, D, table_corner_radius, table_margin_cm)):
-                    warnings.append(
-                        f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm "
-                        "超出圆角桌面可用范围，请检查标注 / 尺寸 / table_corner_radius_cm")
+                elif _it == 0 and not _inside(e):
+                    if table_shape == "circle":
+                        warnings.append(
+                            f"{e['id']}: {dmg_txt} 外接圆超出圆形桌面可用直径，无法完全置于桌面内，请检查标注 / 尺寸")
+                    elif table_corner_radius > 1e-6:
+                        warnings.append(
+                            f"{e['id']}: {dmg_txt} 超出圆角桌面可用范围，"
+                            "请检查标注 / 尺寸 / table_corner_radius_cm")
             if abs(dx) > 1e-6 or abs(dz) > 1e-6:
                 _move_with_children(e["id"], dx, dz, adjusted)
                 changed = True
-        # 2) 两两碰撞（仅当竖直区间真实重叠时）
-        def _inside(e: dict[str, Any], dx: float = 0.0, dz: float = 0.0) -> bool:
-            cx_ = e["center_xz_cm"][0] + dx
-            cz_ = e["center_xz_cm"][1] + dz
-            if table_shape == "circle":
-                return footprint_inside_circle(
-                    cx_, cz_, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                    W, table_margin_cm)
-            if table_corner_radius > 1e-6:
-                return footprint_inside_rounded_table(
-                    cx_, cz_, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                    W, D, table_corner_radius, table_margin_cm)
-            x0, z0, x1, z1 = footprint_aabb(
-                cx_, cz_,
-                e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"])
-            limx = W / 2.0 - table_margin_cm + 1e-6
-            limz = D / 2.0 - table_margin_cm + 1e-6
-            return x0 >= -limx and x1 <= limx and z0 >= -limz and z1 <= limz
-
+        # 2) 两两碰撞（仅当竖直区间真实重叠时）；碰撞体两两求 MTD（最小平移向量）
         n = len(entries)
         for i in range(n):
             for j in range(i + 1, n):
@@ -736,15 +782,13 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 if min(ya1, yb1) - max(ya0, yb0) <= 0.05:
                     continue  # 上下叠放/不接触，不视为碰撞
                 # 若 a 在 b 的支撑链上或反之，也在不同层，不会走到这里
-                res = obb_overlap(tuple(a["center_xz_cm"]), a["collision_width_cm"], a["collision_depth_cm"],
-                                  a["yaw_deg"], tuple(b["center_xz_cm"]), b["collision_width_cm"],
-                                  b["collision_depth_cm"], b["yaw_deg"])
+                res = _volume_of(a).overlap(_volume_of(b))
                 if res is None:
                     continue
                 pen, nrm = res
                 if pen <= collision_eps_cm:
                     continue
-                # 沿最小穿透轴推开（法向从 a 指向 b）；预留 0.03cm 间隙，
+                # 沿最小平移方向推开（法向从 a 指向 b）；预留 0.03cm 间隙，
                 # 保证迭代结束后不会留下 >0.05cm 的“检查误差”。
                 # 关键：靠桌边的物体可能被边界夹回而陷入“推开-夹回”死循环，
                 # 因此先检查移动后是否仍在桌内；若对称推开不可行，则只移动仍在桌内的一方。
@@ -791,6 +835,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         e["depth_cm"] = round(float(e["depth_cm"]), 3)
         e["collision_width_cm"] = round(float(e["collision_width_cm"]), 3)
         e["collision_depth_cm"] = round(float(e["collision_depth_cm"]), 3)
+        if e.get("collision_radius_cm") is not None:
+            e["collision_radius_cm"] = round(0.5 * e["collision_width_cm"], 3)
         e["height_cm"] = round(float(e["height_cm"]), 3)
         e["base_y_cm"] = round(float(e["base_y_cm"]), 3)
 
@@ -801,11 +847,10 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             a, b = entries[i], entries[j]
             if min(a["top_y_cm"], b["top_y_cm"]) - max(a["base_y_cm"], b["base_y_cm"]) <= 0.05:
                 continue
-            res = obb_overlap(tuple(a["center_xz_cm"]), a["collision_width_cm"], a["collision_depth_cm"],
-                              a["yaw_deg"], tuple(b["center_xz_cm"]), b["collision_width_cm"],
-                              b["collision_depth_cm"], b["yaw_deg"])
+            res = _volume_of(a).overlap(_volume_of(b))
             if res is not None and res[0] > 0.05:
-                collisions.append({"a": a["id"], "b": b["id"], "overlap_cm": round(res[0], 2)})
+                collisions.append({"a": a["id"], "b": b["id"], "overlap_cm": round(res[0], 2),
+                                   "shapes": [a.get("collision_shape", "rect"), b.get("collision_shape", "rect")]})
 
     return {
         "scene": spec.get("scene", ""),

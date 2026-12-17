@@ -2,7 +2,7 @@
 
 > 编制日期：2026-12-17
 > 适用对象：成员 A（框架 / 联调 / 展示）与成员 C（采集 / 资产 / 文档）
-> 代码仓库：<https://github.com/qiaoqihan/ComputerGraphics.git>（`main` 分支，当前最新提交 `f4f4dfc`）
+> 代码仓库：<https://github.com/qiaoqihan/ComputerGraphics.git>（`main` 分支，最新提交以 `git log -1` 为准）
 > 详细算法与完整命令见 `tools/tabletop_pipeline/README_B.md`；本文只保留交接时必须知道的信息。
 
 ---
@@ -17,11 +17,13 @@ B 负责的核心代码全部在 `tools/tabletop_pipeline/`，已通过 GitHub `
 | `generalize_desk` | 合成演示场景（120×60 cm 矩形桌） | 7 | 8 | 2972 | solvePnP，重投影 mean 0.001 px，留出验证点 max 0.007 px | PASS（0 error / 0 warning） |
 | `real_desk` | 真实照片参考场景（120×60 cm 矩形桌） | 8 | 9 | 12610 | 无 `view1_corners`，使用默认兜底相机 | PASS（0 error / 2 warning） |
 
-> `real_desk` 的两条既有 warning：`plant` 因防碰撞 / 边界约束移动 4.69 cm，`boxes` 移动 2.15 cm；这是布局收敛提示，不是校验错误，答辩/报告里请如实说明。
+> `real_desk` 的两条既有 warning：`plant` 因防碰撞 / 边界约束移动 4.43 cm，`boxes` 移动 1.55 cm；这是布局收敛提示，不是校验错误，答辩/报告里请如实说明。
 >
 > **重要说明**：当前 `main_desk`、`generalize_desk` 是合成演示数据；`real_desk` 是真实照片验证场景，但尚无 view1 四角标定（默认相机）。如果最终验收要求两套“真实拍摄 + 完整标定”的场景，请 C 按第 4 节规范尽快补齐照片 / `objects_spec.json` / 资产，B 再重跑。
 
 此外，第 15 轮已加入**圆形桌面支持**（读取桌沿椭圆 → 反解相机位姿 → 透视校正俯拍 → 按圆盘做布局边界夹取 / 防碰撞 → 生成圆桌网格与圆盘贴图清理），并用一个直径 120 cm 的合成圆形场景验证：俯拍边界重投影 mean 约 5.5e-5 px，view1 相机位置恢复误差 < 0.001 cm，PASS（0 error / 0 warning）。该合成圆形场景仅用于回归验证，不在当前三套交付目录里。
+
+碰撞体积采用**形状感知凸碰撞体**（`geometry.CollisionVolume`）：矩形 OBB（书本、显示器底座、键盘、纸巾盒、叠盒、外部资产）/ 圆盘（圆瓶、马克杯、盆栽花盆）/ 程序化网格凸包（鼠标、香蕉、椭球），两两之间按分离轴 / 最近点求精确 MTD 推开，桌面边界也按碰撞体真实形状内缩（圆盘对矩形 / 圆形 / 圆角桌面为解析内缩）。俯视布局图 `03_layout_topview.png` 的**绿色虚线**即碰撞体轮廓，`layout_report.json` 每个物体带 `collision_shape`（`rect`/`disc`/`poly`）以及 `collision_radius_cm` / `collision_polygon_cm`。如果调整了物体标注位置后仍出现位移 warning，先看绿色虚线是否与相邻物体 / 桌沿相交。
 
 ### 文件在哪里
 

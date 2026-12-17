@@ -1554,5 +1554,389 @@ class TestRobustGeometryImprovements(unittest.TestCase):
         self.assertLess(float(err2.max()), 1.5)
 
 
+class TestCollisionVolumes(unittest.TestCase):
+    """形状感知凸碰撞体：圆盘 / 凸包多边形 / 矩形 OBB 的 MTD、边界内缩与布局集成。"""
+
+    def _base_spec(self, objects):
+        return {
+            "scene": "unit",
+            "table_cm": [120.0, 60.0, 3.0],
+            "table_height_cm": 75.0,
+            "objects": objects,
+        }
+
+    def _identity_corners_H(self):
+        W, D = 120.0, 60.0
+        s = 8.0
+        img_corners = np.array([[0, 0], [W * s, 0], [W * s, D * s], [0, D * s]], dtype=np.float64)
+        return homography_image_to_table(img_corners, [W, D, 3.0])
+
+    def _world_bbox_px(self, cx, cz, w, d, yaw):
+        W, D, s = 120.0, 60.0, 8.0
+        pts = footprint_corners_world(cx, cz, w, d, yaw)
+        px = np.column_stack([(pts[:, 0] + W / 2) * s, (pts[:, 1] + D / 2) * s])
+        return [float(px[:, 0].min()), float(px[:, 1].min()), float(px[:, 0].max()), float(px[:, 1].max())]
+
+    @staticmethod
+    def _square_poly(cx, cz, half, yaw_deg=0.0):
+        from tabletop_pipeline.geometry import local_to_world_xz
+        pts = [(-half, -half), (half, -half), (half, half), (-half, half)]
+        return np.array([local_to_world_xz(cx, cz, yaw_deg, x, z) for x, z in pts])
+
+    def test_disc_overlap_mtd(self):
+        from tabletop_pipeline.geometry import disc_overlap
+        res = disc_overlap((0.0, 0.0), 5.0, (8.0, 0.0), 5.0)
+        self.assertIsNotNone(res)
+        pen, n = res
+        self.assertAlmostEqual(pen, 2.0, places=6)
+        self.assertAlmostEqual(n[0], 1.0, places=6)
+        self.assertAlmostEqual(n[1], 0.0, places=6)
+        # 恰好相切 / 分离：无碰撞
+        self.assertIsNone(disc_overlap((0.0, 0.0), 5.0, (10.0, 0.0), 5.0))
+        self.assertIsNone(disc_overlap((0.0, 0.0), 5.0, (12.0, 3.0), 5.0))
+        # 同心：穿透 = ra + rb，方向取稳定默认值
+        pen0, n0 = disc_overlap((1.0, 2.0), 4.0, (1.0, 2.0), 6.0)
+        self.assertAlmostEqual(pen0, 10.0, places=6)
+        self.assertAlmostEqual(math.hypot(*n0), 1.0, places=6)
+        # 斜向：推出后应分离
+        pen1, n1 = disc_overlap((0.0, 0.0), 4.0, (3.0, 4.0), 3.0)
+        self.assertAlmostEqual(pen1, 2.0, places=6)
+        self.assertTrue(np.allclose(n1, (0.6, 0.8), atol=1e-6))
+        self.assertIsNone(disc_overlap((0.0, 0.0), 4.0, (3.0 + 2.0 * 0.6, 4.0 + 2.0 * 0.8), 3.0))
+
+    def test_disc_obb_overlap(self):
+        from tabletop_pipeline.geometry import disc_obb_overlap
+        # 圆心在矩形外、正对右侧面
+        pen, n = disc_obb_overlap((12.0, 0.0), 5.0, (0.0, 0.0), 20.0, 10.0, 0.0)
+        self.assertAlmostEqual(pen, 3.0, places=6)
+        self.assertTrue(np.allclose(n, (-1.0, 0.0), atol=1e-6))
+        # 圆心在矩形内：沿最近面推出，穿透 = r + 面距（最近面为 z=±5，面距 5）
+        pen, n = disc_obb_overlap((2.0, 0.0), 2.0, (0.0, 0.0), 20.0, 10.0, 0.0)
+        self.assertAlmostEqual(pen, 7.0, places=6)
+        self.assertTrue(np.allclose(n, (0.0, -1.0), atol=1e-6) or np.allclose(n, (0.0, 1.0), atol=1e-6))
+        # 圆心在矩形外、靠近角点：最近点为角点 (10, 5)
+        pen, n = disc_obb_overlap((12.0, 7.0), 3.0, (0.0, 0.0), 20.0, 10.0, 0.0)
+        self.assertAlmostEqual(pen, 3.0 - math.hypot(2.0, 2.0), places=6)
+        self.assertTrue(np.allclose(n, (-1.0 / math.sqrt(2.0), -1.0 / math.sqrt(2.0)), atol=1e-6))
+        # 旋转矩形：MTD 与“同一矩形转凸多边形”的圆-凸多边形结果一致
+        from tabletop_pipeline.geometry import disc_convex_polygon_overlap
+        c, r = (12.0, 0.0), 2.0
+        yaw = 30.0
+        res_rect = disc_obb_overlap(c, r, (0.0, 0.0), 20.0, 10.0, yaw)
+        from tabletop_pipeline.geometry import footprint_corners_world
+        poly = footprint_corners_world(0.0, 0.0, 20.0, 10.0, yaw)
+        res_poly = disc_convex_polygon_overlap(c, r, poly)
+        self.assertIsNotNone(res_rect)
+        self.assertIsNotNone(res_poly)
+        self.assertAlmostEqual(res_rect[0], res_poly[0], places=6)
+        self.assertGreater(float(np.dot(res_rect[1], res_poly[1])), 0.999)
+        # 沿 MTD 把矩形推开后不再相交（允许浮点残差）
+        nx, nz = res_rect[1]
+        pushed = (0.0 + res_rect[0] * nx, 0.0 + res_rect[0] * nz)
+        after = disc_obb_overlap(c, r, pushed, 20.0, 10.0, yaw)
+        self.assertTrue(after is None or after[0] < 1e-9)
+
+    def test_convex_hull_and_simplify(self):
+        from tabletop_pipeline.geometry import convex_hull_2d, simplify_convex_polygon, polygon_area
+        ang = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+        ring = np.column_stack([10.0 * np.cos(ang), 10.0 * np.sin(ang)])
+        rng = np.random.default_rng(7)
+        inner = rng.uniform(-4.0, 4.0, size=(40, 2))
+        hull = convex_hull_2d(np.vstack([ring, inner]))
+        self.assertEqual(len(hull), 24)
+        area = polygon_area(hull)
+        self.assertAlmostEqual(area, 0.5 * 24 * 100.0 * math.sin(2.0 * math.pi / 24), delta=0.05)
+        # CCW 定向（有符号面积 > 0）
+        x, z = hull[:, 0], hull[:, 1]
+        signed = 0.5 * float(np.dot(x, np.roll(z, -1)) - np.dot(z, np.roll(x, -1)))
+        self.assertGreater(signed, 0.0)
+        # 共线中间点被去掉
+        col = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [3.0, 3.0], [0.0, 3.0]])
+        hull_col = convex_hull_2d(col)
+        self.assertEqual(len(hull_col), 4)
+        self.assertAlmostEqual(polygon_area(hull_col), 9.0, places=6)
+        # 冗余顶点精简：高密度凸包（200 边形）按 tol 抽稀，面积损失受周长×tol 约束，仍为凸且 CCW
+        ang2 = np.linspace(0.0, 2.0 * math.pi, 200, endpoint=False)
+        dense = np.column_stack([10.0 * np.cos(ang2), 10.0 * np.sin(ang2)])
+        area_dense = polygon_area(dense)
+        tol = 0.12
+        simp = simplify_convex_polygon(dense, tol_cm=tol)
+        self.assertGreaterEqual(len(simp), 3)
+        self.assertLess(len(simp), 40)
+        area_simp = polygon_area(simp)
+        self.assertLessEqual(area_simp, area_dense + 1e-6)
+        self.assertGreater(area_simp, area_dense - 2.0 * tol * 2.0 * math.pi * 10.0)
+        # 每个被删顶点到精简多边形边界的距离均 <= 2·tol（受迭代累计影响放宽到 2 倍）
+        n_s = len(simp)
+        dmax = 0.0
+        for p in dense:
+            dmin = float("inf")
+            for i in range(n_s):
+                ax, az = simp[i]
+                bx, bz = simp[(i + 1) % n_s]
+                ex, ez = bx - ax, bz - az
+                l2 = ex * ex + ez * ez
+                t = max(0.0, min(1.0, ((p[0] - ax) * ex + (p[1] - az) * ez) / l2))
+                dmin = min(dmin, math.hypot(p[0] - (ax + t * ex), p[1] - (az + t * ez)))
+            dmax = max(dmax, dmin)
+        self.assertLessEqual(dmax, 2.0 * tol)
+        # 保持 CCW
+        x, z = simp[:, 0], simp[:, 1]
+        self.assertGreater(float(np.dot(x, np.roll(z, -1)) - np.dot(z, np.roll(x, -1))), 0.0)
+        # tol<=0 时原样返回
+        self.assertEqual(len(simplify_convex_polygon(dense, tol_cm=0.0)), len(dense))
+
+    def test_convex_polygon_and_disc_polygon_mtd(self):
+        from tabletop_pipeline.geometry import convex_polygon_overlap, disc_convex_polygon_overlap
+        a = self._square_poly(0.0, 0.0, 5.0)
+        b = self._square_poly(9.5, 0.0, 5.0)
+        res = convex_polygon_overlap(a, b)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res[0], 0.5, places=6)
+        self.assertTrue(np.allclose(res[1], (1.0, 0.0), atol=1e-6))
+        # 反序：法向取反、穿透深度不变
+        rev = convex_polygon_overlap(b, a)
+        self.assertAlmostEqual(rev[0], res[0], places=6)
+        self.assertTrue(np.allclose(rev[1], (-1.0, 0.0), atol=1e-6))
+        # 相切 / 分离
+        self.assertIsNone(convex_polygon_overlap(a, self._square_poly(10.0, 0.0, 5.0)))
+        self.assertIsNone(convex_polygon_overlap(a, self._square_poly(11.5, 2.0, 5.0)))
+        # 45° 菱形互相重叠：MTD 推出后不再相交
+        c45 = self._square_poly(0.0, 0.0, 5.0, 45.0)
+        res45 = convex_polygon_overlap(a, c45)
+        self.assertIsNotNone(res45)
+        self.assertAlmostEqual(res45[0], 5.0 + 5.0 * math.sqrt(2.0), places=4)
+        self.assertAlmostEqual(math.hypot(*res45[1]), 1.0, places=6)
+        nx, nz = res45[1]
+        d = res45[0]
+        moved = c45 + np.array([d * nx, d * nz])
+        after45 = convex_polygon_overlap(a, moved)
+        self.assertTrue(after45 is None or after45[0] < 1e-9)
+        # 圆盘 - 凸多边形：边外 / 内部 / 分离
+        res = disc_convex_polygon_overlap((8.0, 0.0), 4.0, a)
+        self.assertAlmostEqual(res[0], 1.0, places=6)
+        self.assertTrue(np.allclose(res[1], (-1.0, 0.0), atol=1e-6))
+        self.assertIsNone(disc_convex_polygon_overlap((8.0, 0.0), 2.0, a))
+        inside = disc_convex_polygon_overlap((0.0, 0.0), 2.0, a)
+        self.assertAlmostEqual(inside[0], 7.0, places=6)
+        self.assertAlmostEqual(math.hypot(*inside[1]), 1.0, places=6)
+        moved = a + np.array([inside[0] * inside[1][0], inside[0] * inside[1][1]])
+        after_in = disc_convex_polygon_overlap((0.0, 0.0), 2.0, moved)
+        self.assertTrue(after_in is None or after_in[0] < 1e-9)
+
+    def test_collision_volume_cross_shape_and_table_bounds(self):
+        from tabletop_pipeline.geometry import (CollisionVolume, local_to_world_xz,
+                                                footprint_corners_world)
+        # local_offsets 与既有约定一致
+        rect = CollisionVolume("rect", 10.0, -5.0, 20.0, 10.0, 30.0)
+        self.assertTrue(np.allclose(rect.local_offsets(),
+                                    footprint_corners_world(0.0, 0.0, 20.0, 10.0, 30.0), atol=1e-9))
+        hull = np.array([(-4.0, -3.0), (4.0, -3.0), (5.0, 2.0), (0.0, 4.0), (-5.0, 1.0)])
+        poly = CollisionVolume("poly", 3.0, 2.0, 10.0, 7.0, 25.0, hull_local=hull)
+        expect = np.array([local_to_world_xz(3.0, 2.0, 25.0, x, z) for x, z in hull])
+        self.assertTrue(np.allclose(poly.world_polygon(), expect, atol=1e-9))
+        x0, z0, x1, z1 = poly.aabb()
+        self.assertAlmostEqual(x0, float(expect[:, 0].min()), places=9)
+        self.assertAlmostEqual(z1, float(expect[:, 1].max()), places=9)
+        t = poly.translated(1.5, -2.5)
+        self.assertTrue(np.allclose(t.world_polygon(), expect + np.array([1.5, -2.5]), atol=1e-9))
+
+        disc = CollisionVolume("disc", 0.0, 0.0, 10.0, 10.0, 0.0, radius=5.0)
+        box = CollisionVolume("rect", 8.5, 0.0, 10.0, 10.0, 0.0)
+        res = disc.overlap(box)
+        self.assertAlmostEqual(res[0], 1.5, places=6)
+        self.assertTrue(np.allclose(res[1], (1.0, 0.0), atol=1e-6))
+        rev = box.overlap(disc)
+        self.assertAlmostEqual(rev[0], res[0], places=6)
+        self.assertTrue(np.allclose(rev[1], (-1.0, 0.0), atol=1e-6))
+        # 三种形状两两组合：正反序穿透一致、法向相反
+        sq_rect = CollisionVolume("rect", 2.0, 3.0, 10.0, 10.0, 40.0)
+        sq_poly = CollisionVolume("poly", 1.0, 1.0, 10.0, 10.0, 10.0,
+                                  hull_local=self._square_poly(0.0, 0.0, 5.0))
+        d2 = CollisionVolume("disc", 1.0, 2.0, 10.0, 10.0, 0.0, radius=6.0)
+        vols = [disc, d2, box, sq_rect, sq_poly, poly]
+        for i, va in enumerate(vols):
+            for j, vb in enumerate(vols):
+                if i == j:
+                    continue
+                ab = va.overlap(vb)
+                ba = vb.overlap(va)
+                self.assertEqual(ab is None, ba is None)
+                if ab is None:
+                    continue
+                self.assertAlmostEqual(ab[0], ba[0], places=6)
+                self.assertAlmostEqual(ab[1][0], -ba[1][0], places=5)
+                self.assertAlmostEqual(ab[1][1], -ba[1][1], places=5)
+
+    def test_disc_boundary_clamps_rect_circle_rounded(self):
+        from tabletop_pipeline.geometry import (disc_inside_table, clamp_disc_inside_table,
+                                                disc_inside_circle, clamp_disc_inside_circular_table,
+                                                disc_inside_rounded_table, clamp_disc_inside_rounded_table)
+        # 矩形桌面：半宽高各减 margin + r
+        self.assertTrue(disc_inside_table(54.5, 0.0, 5.08, 120.0, 60.0, 0.4))
+        self.assertFalse(disc_inside_table(54.6, 0.0, 5.08, 120.0, 60.0, 0.4))
+        nx, nz, dx, dz = clamp_disc_inside_table(58.0, 29.0, 5.08, 120.0, 60.0, 0.4)
+        self.assertAlmostEqual(nx, 54.52, places=6)
+        self.assertAlmostEqual(nz, 24.52, places=6)
+        self.assertAlmostEqual(dx, -3.48, places=6)
+        self.assertTrue(disc_inside_table(nx, nz, 5.08, 120.0, 60.0, 0.4))
+        # 放不下：零调整
+        self.assertEqual(clamp_disc_inside_table(1.0, 2.0, 40.0, 120.0, 60.0, 0.4),
+                         (1.0, 2.0, 0.0, 0.0))
+        # 圆形桌面：R - margin - r 径向夹取
+        self.assertTrue(disc_inside_circle(41.5, 0.0, 8.0, 100.0, 0.4))
+        self.assertFalse(disc_inside_circle(42.0, 0.0, 8.0, 100.0, 0.4))
+        nx, nz, dx, dz = clamp_disc_inside_circular_table(45.0, 0.0, 8.0, 100.0, 0.4)
+        self.assertAlmostEqual(nx, 41.6, places=6)
+        self.assertAlmostEqual(nz, 0.0, places=9)
+        self.assertAlmostEqual(dx, -3.4, places=6)
+        nx, nz, _, _ = clamp_disc_inside_circular_table(30.0, 30.0, 8.0, 100.0, 0.4)
+        self.assertAlmostEqual(math.hypot(nx, nz), 41.6, places=6)
+        # 圆角桌面：按 margin + r 精确内缩（hx=44.6, hz=24.6, c_eff=4.6）
+        self.assertTrue(disc_inside_rounded_table(44.0, 0.0, 5.0, 100.0, 60.0, 10.0, 0.4))
+        # (47, 23) 在圆角外：应被投影回内缩圆角矩形内
+        self.assertFalse(disc_inside_rounded_table(47.0, 23.0, 5.0, 100.0, 60.0, 10.0, 0.4))
+        nx, nz, dx, dz = clamp_disc_inside_rounded_table(47.0, 23.0, 5.0, 100.0, 60.0, 10.0, 0.4)
+        self.assertTrue(disc_inside_rounded_table(nx, nz, 5.0, 100.0, 60.0, 10.0, 0.4))
+        self.assertLess(dx, 0.0)
+        self.assertLess(dz, 0.0)
+        self.assertLessEqual(abs(nx), 44.6 + 1e-6)
+        self.assertLessEqual(abs(nz), 24.6 + 1e-6)
+        # 已在内部：零调整
+        self.assertEqual(clamp_disc_inside_rounded_table(10.0, 5.0, 5.0, 100.0, 60.0, 10.0, 0.4),
+                         (10.0, 5.0, 0.0, 0.0))
+
+    def test_collision_volume_inside_table_all_shapes(self):
+        from tabletop_pipeline.geometry import CollisionVolume
+        square = self._square_poly(0.0, 0.0, 5.0)
+        poly = CollisionVolume("poly", 44.0, 0.0, 10.0, 10.0, 0.0, hull_local=square)
+        disc = CollisionVolume("disc", 41.0, 0.0, 16.0, 16.0, 0.0, radius=8.0)
+        box = CollisionVolume("rect", 50.0, 0.0, 10.0, 10.0, 0.0)
+        # 圆形桌面 D=100 margin 0.4
+        self.assertTrue(poly.inside_table("circle", 100.0, 100.0, 0.0, 0.4))
+        self.assertTrue(disc.inside_table("circle", 100.0, 100.0, 0.0, 0.4))
+        self.assertFalse(box.inside_table("circle", 100.0, 100.0, 0.0, 0.4))
+        for vol in (poly, disc, box):
+            nx, nz, dx, dz = vol.clamp_inside_table("circle", 100.0, 100.0, 0.0, 0.4)
+            moved = vol.translated(dx, dz)
+            self.assertTrue(moved.inside_table("circle", 100.0, 100.0, 0.0, 0.4),
+                            f"{vol.shape} clamp 后仍在圆桌外: {nx},{nz}")
+            self.assertLessEqual(math.hypot(nx, nz), 49.6 + 1e-6)
+            # 已在内部不应调整
+            if vol.inside_table("circle", 100.0, 100.0, 0.0, 0.4):
+                self.assertAlmostEqual(dx, 0.0, places=9)
+                self.assertAlmostEqual(dz, 0.0, places=9)
+        # 圆角矩形桌面 W=100 D=60 cr=10 margin=0.4
+        far_poly = CollisionVolume("poly", 46.0, 25.0, 10.0, 10.0, 0.0, hull_local=square)
+        self.assertFalse(far_poly.inside_table("rect", 100.0, 60.0, 10.0, 0.4))
+        nx, nz, dx, dz = far_poly.clamp_inside_table("rect", 100.0, 60.0, 10.0, 0.4)
+        self.assertTrue(far_poly.translated(dx, dz).inside_table("rect", 100.0, 60.0, 10.0, 0.4))
+        self.assertLess(dx, 0.0)
+        self.assertLess(dz, 0.0)
+        # 普通矩形桌面
+        for vol in (poly, disc, box):
+            nx, nz, dx, dz = vol.clamp_inside_table("rect", 120.0, 60.0, 0.0, 0.4)
+            self.assertTrue(vol.translated(dx, dz).inside_table("rect", 120.0, 60.0, 0.0, 0.4))
+        # disc 的矩形边界只依赖 radius，不依赖 width/depth
+        d2 = CollisionVolume("disc", 56.0, 0.0, 1.0, 99.0, 0.0, radius=4.0)
+        self.assertFalse(d2.inside_table("rect", 120.0, 60.0, 0.0, 0.4))
+        nx, nz, _, _ = d2.clamp_inside_table("rect", 120.0, 60.0, 0.0, 0.4)
+        self.assertAlmostEqual(nx, 55.6, places=6)
+
+    def test_layout_shape_aware_collision_and_boundaries(self):
+        """布局输出携带碰撞体信息；圆罐/盆栽按圆盘求 MTD，鼠标按凸包求 MTD，贴边只按圆盘半径夹取。"""
+        from tabletop_pipeline.layout import solve_layout
+        from tabletop_pipeline.geometry import disc_overlap, polygon_area, footprint_aabb
+
+        H = self._identity_corners_H()
+        spec = self._base_spec([
+            {"id": "jar1", "label": "vase", "shape": "vase", "height_cm": 13.0},
+            {"id": "jar2", "label": "vase", "shape": "vase", "height_cm": 13.0},
+            {"id": "plant", "label": "plant", "shape": "plant", "height_cm": 16.0},
+            {"id": "mouse", "label": "mouse", "shape": "mouse"},
+            {"id": "book", "label": "book", "shape": "book", "thickness_cm": 2.0},
+        ])
+        ann = {"manual_boxes": [
+            # 两个直径 15.08 的圆罐中心相距 10cm：圆盘重叠 5.08cm，应沿连线推开到 ≥15.08
+            {"id": "jar1", "label": "vase", "bbox": self._world_bbox_px(-20.0, 0.0, 15.08, 15.08, 0.0), "yaw_deg": 0.0},
+            {"id": "jar2", "label": "vase", "bbox": self._world_bbox_px(-10.0, 0.0, 15.08, 15.08, 0.0), "yaw_deg": 0.0},
+            # 盆栽贴右边界：圆盘半径 5.04，中心应被夹到 x = 60 - 0.4 - 5.04 = 54.56
+            {"id": "plant", "label": "plant", "bbox": self._world_bbox_px(57.0, -20.0, 20.4, 18.1, 0.0), "yaw_deg": 0.0},
+            # 鼠标（凸包碰撞体）与书（矩形 OBB）互不接触
+            {"id": "mouse", "label": "mouse", "bbox": self._world_bbox_px(20.0, 18.0, 11.0, 6.2, 20.0), "yaw_deg": 20.0},
+            {"id": "book", "label": "book", "bbox": self._world_bbox_px(15.0, -15.0, 21.0, 14.8, 0.0), "yaw_deg": 0.0},
+        ]}
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".", max_iters=12)
+        objs = {o["id"]: o for o in layout["objects"]}
+        jar1, jar2, plant, mouse = objs["jar1"], objs["jar2"], objs["plant"], objs["mouse"]
+        # 圆盘字段
+        for j in (jar1, jar2, plant):
+            self.assertEqual(j["collision_shape"], "disc")
+            self.assertAlmostEqual(2.0 * j["collision_radius_cm"], j["collision_width_cm"], delta=0.01)
+            self.assertAlmostEqual(j["collision_width_cm"], j["collision_depth_cm"], delta=1e-6)
+        self.assertAlmostEqual(plant["collision_radius_cm"], 0.5 * 0.56 * plant["depth_cm"], delta=0.05)
+        # 圆罐间距：两圆盘不再重叠（容差 0.1cm）
+        c1, c2 = jar1["center_xz_cm"], jar2["center_xz_cm"]
+        d12 = math.hypot(c2[0] - c1[0], c2[1] - c1[1])
+        self.assertGreater(d12, jar1["collision_radius_cm"] + jar2["collision_radius_cm"] - 0.1)
+        self.assertLess(d12, jar1["collision_radius_cm"] + jar2["collision_radius_cm"] + 1.0)
+        # 两只圆罐沿 x 轴互相推开（MTD 均分）
+        self.assertAlmostEqual(c1[1], 0.0, delta=0.05)
+        self.assertAlmostEqual(c2[1], 0.0, delta=0.05)
+        self.assertAlmostEqual(0.5 * (c1[0] + c2[0]), -15.0, delta=0.2)
+        # 盆栽圆盘贴右边界：中心 x = 60 - 0.4 - 5.04 = 54.56，叶片允许探出
+        self.assertAlmostEqual(plant["center_xz_cm"][0], 54.56, delta=0.06)
+        self.assertEqual(layout["collisions_remaining"], [])
+        # 鼠标：凸包碰撞体
+        self.assertEqual(mouse["collision_shape"], "poly")
+        pg = np.asarray(mouse["collision_polygon_cm"], dtype=float)
+        self.assertGreaterEqual(len(pg), 3)
+        self.assertLess(polygon_area(pg), mouse["collision_width_cm"] * mouse["collision_depth_cm"] * 0.97)
+        self.assertAlmostEqual(float(pg[:, 0].max() - pg[:, 0].min()), mouse["collision_width_cm"], delta=0.05)
+        # 书本：矩形 OBB
+        self.assertEqual(objs["book"]["collision_shape"], "rect")
+        self.assertIsNone(objs["book"].get("collision_radius_cm"))
+        self.assertIsNone(objs["book"].get("collision_polygon_cm"))
+
+    def test_disc_vs_obb_footprint_corner_case(self):
+        """圆罐位于书本右后角附近：OBB 足迹会重叠，但圆盘与书角距离足够，不应被误推。"""
+        from tabletop_pipeline.layout import solve_layout
+        from tabletop_pipeline.geometry import footprint_corners_world, obb_overlap
+
+        W, D, s = 120.0, 60.0, 8.0
+        H = self._identity_corners_H()
+
+        def wb(cx, cz, w, d, yaw=0.0):
+            pts = footprint_corners_world(cx, cz, w, d, yaw)
+            px = np.column_stack([(pts[:, 0] + W / 2) * s, (pts[:, 1] + D / 2) * s])
+            return [float(px[:, 0].min()), float(px[:, 1].min()), float(px[:, 0].max()), float(px[:, 1].max())]
+
+        spec = self._base_spec([
+            {"id": "book", "label": "book", "shape": "book", "thickness_cm": 2.0},
+            {"id": "jar", "label": "vase", "shape": "vase", "height_cm": 13.0},
+        ])
+        # 书 21x14.8 居中于原点：x∈[-10.5,10.5], z∈[-7.4,7.4]；罐直径 15.08 (r=7.54)
+        book_c = (0.0, 0.0)
+        jar_c = (17.8, 13.0)
+        # 验证测试前提：按旧矩形足迹 15.08x15.08，两个 OBB 确实相交
+        pre = obb_overlap(book_c, 21.0, 14.8, 0.0, jar_c, 15.08, 15.08, 0.0)
+        self.assertIsNotNone(pre)
+        self.assertGreater(pre[0], 0.05)
+        # 而圆盘到书角 (10.5, 7.4) 的距离 = hypot(7.3, 5.6) = 9.20 > 7.54，不碰撞
+        self.assertGreater(math.hypot(jar_c[0] - 10.5, jar_c[1] - 7.4), 7.54)
+        ann = {"manual_boxes": [
+            {"id": "book", "label": "book", "bbox": wb(*book_c, 21.0, 14.8), "yaw_deg": 0.0},
+            {"id": "jar", "label": "vase", "bbox": wb(*jar_c, 15.08, 15.08), "yaw_deg": 0.0},
+        ]}
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".", max_iters=6)
+        objs = {o["id"]: o for o in layout["objects"]}
+        jar = objs["jar"]
+        self.assertEqual(jar["collision_shape"], "disc")
+        self.assertAlmostEqual(jar["center_xz_cm"][0], jar_c[0], delta=0.05)
+        self.assertAlmostEqual(jar["center_xz_cm"][1], jar_c[1], delta=0.05)
+        self.assertEqual(jar["adjustments_cm"], [0.0, 0.0])
+        self.assertEqual(layout["collisions_remaining"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

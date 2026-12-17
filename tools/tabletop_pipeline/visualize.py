@@ -15,7 +15,7 @@ from matplotlib.patches import Rectangle
 import numpy as np
 
 from .camera import project_points_world
-from .geometry import footprint_corners_world
+from .geometry import CollisionVolume, footprint_corners_world
 from .io_utils import imwrite_unicode, imread_unicode
 
 PALETTE_BGR = [
@@ -101,8 +101,31 @@ def _setup_cjk_font() -> None:
         pass
 
 
+def _collision_volume_from_obj(obj: dict[str, Any]) -> CollisionVolume | None:
+    """由布局条目重建碰撞体（圆盘 / 网格凸包多边形 / 矩形 OBB），用于俯视图叠加核对。"""
+    cw = obj.get("collision_width_cm", obj.get("width_cm"))
+    cd = obj.get("collision_depth_cm", obj.get("depth_cm"))
+    if cw is None or cd is None:
+        return None
+    cs = str(obj.get("collision_shape") or "rect")
+    cx, cz = obj.get("center_xz_cm", [0.0, 0.0])
+    yaw = float(obj.get("yaw_deg", 0.0))
+    if cs == "disc":
+        r = obj.get("collision_radius_cm")
+        r = 0.5 * float(cw) if r is None else float(r)
+        return CollisionVolume("disc", float(cx), float(cz), 2.0 * r, 2.0 * r, yaw, float(r))
+    if cs == "poly" and obj.get("collision_polygon_cm"):
+        hull = np.asarray(obj["collision_polygon_cm"], dtype=np.float64).reshape(-1, 2)
+        return CollisionVolume("poly", float(cx), float(cz), float(cw), float(cd), yaw, 0.0, hull)
+    return CollisionVolume("rect", float(cx), float(cz), float(cw), float(cd), yaw)
+
+
 def draw_layout_topview(layout: dict[str, Any], out_path: str | Path) -> None:
-    """绘制桌面俯视布局图（X 向右，Z 向下，即俯拍视角），标注编号/尺寸/朝向。"""
+    """绘制桌面俯视布局图（X 向右，Z 向下，即俯拍视角），标注编号/尺寸/朝向。
+
+    实线填充 = 视觉底面足迹（width × depth）；绿色虚线 = 形状感知碰撞体
+    （圆形容器 / 花盆的圆盘、香蕉 / 鼠标 / 椭球的网格凸包、缩小后的显示器底座矩形）。
+    """
     _setup_cjk_font()
     W, D = float(layout["table_cm"][0]), float(layout["table_cm"][1])
     is_circle = str(layout.get("table_shape", "rect")).lower() == "circle"
@@ -131,6 +154,15 @@ def draw_layout_topview(layout: dict[str, Any], out_path: str | Path) -> None:
         alpha = 0.75 if base_y < 1e-6 else 0.55
         ec = "#222222" if base_y < 1e-6 else "#aa2222"
         ax.add_patch(MplPolygon(poly_xy, closed=True, facecolor=color, edgecolor=ec, alpha=alpha, linewidth=1.6))
+        # 碰撞体轮廓（绿色虚线）：圆盘 / 凸包多边形 / 缩小后的矩形 OBB
+        vol = _collision_volume_from_obj(obj)
+        if vol is not None and (str(obj.get("collision_shape") or "rect") != "rect"
+                                or abs(float(vol.width) - float(w)) > 0.05
+                                or abs(float(vol.depth) - float(d)) > 0.05):
+            cpts = vol.world_polygon()
+            cpoly_xy = np.stack([cpts[:, 0], -cpts[:, 1]], axis=1)
+            ax.add_patch(MplPolygon(cpoly_xy, closed=True, facecolor="none", edgecolor="#0b7a4b",
+                                    linestyle="--", linewidth=1.2, alpha=0.95, zorder=4))
         # 局部 +X 方向箭头（亮度/朝向指示）
         t = math.radians(yaw)
         ax.arrow(cx, -cz, 0.35 * w * math.cos(t), 0.35 * w * math.sin(t),
@@ -154,7 +186,7 @@ def draw_layout_topview(layout: dict[str, Any], out_path: str | Path) -> None:
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("X (cm)  →")
     ax.set_ylabel("−Z (cm)  ↑（绘图上方=桌面后方）")
-    ax.set_title(f"桌面布局俯视图 — {layout.get('scene', '')}（箭头为物体局部 +X / 长边方向）", fontsize=11)
+    ax.set_title(f"桌面布局俯视图 — {layout.get('scene', '')}（箭头为物体局部 +X / 长边方向；绿色虚线 = 碰撞体）", fontsize=11)
     ax.grid(True, linestyle=":", alpha=0.35)
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
