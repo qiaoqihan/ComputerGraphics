@@ -6,6 +6,7 @@ Pillow>=10.0
 matplotlib>=3.8
 trimesh>=4.4
 fast-simplification>=0.1.7      # 外部网格二次误差减面（trimesh.simplify_quadric_decimation 后端）
+scipy>=1.10                     # UV 保真减面的最近表面点查询（cKDTree）
 
 # ---- 可选：仅在需要自动 YOLOv8 检测/分割时安装 ----
 ultralytics>=8.2

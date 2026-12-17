@@ -204,3 +204,39 @@ def draw_eval_points(view1_path: str | Path, camera_pose: dict[str, Any], out_pa
         cv2.putText(img, f"{ep.get('name', '')} {ep['error_px']:.1f}px",
                     (int(c[0]) + 8, int(c[1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 1)
     imwrite_unicode(out_path, img)
+
+
+def draw_textures_preview(textures: list[tuple[str, str | Path]], out_path: str | Path,
+                          cols: int = 3, tile_w: int = 420, tile_h: int = 280) -> None:
+    """把所有导出的图集/贴图拼成一张预览图（报告用），标出物体 id 与分辨率。"""
+    tiles: list[tuple[str, np.ndarray]] = []
+    for name, p in textures:
+        try:
+            img = imread_unicode(p)
+        except Exception:
+            continue
+        if img is None or img.size == 0:
+            continue
+        tiles.append((str(name), img))
+    if not tiles:
+        return
+    rows = int(math.ceil(len(tiles) / float(cols)))
+    pad, cap_h = 12, 30
+    canvas = np.full((rows * (tile_h + cap_h + pad) + pad,
+                      cols * (tile_w + pad) + pad, 3), 245, dtype=np.uint8)
+    for i, (name, img) in enumerate(tiles):
+        r, c = divmod(i, cols)
+        x0 = pad + c * (tile_w + pad)
+        y0 = pad + r * (tile_h + cap_h + pad)
+        h, w = img.shape[:2]
+        s = min((tile_w - 4) / float(max(w, 1)), (tile_h - 4) / float(max(h, 1)))
+        nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+        ox = x0 + (tile_w - nw) // 2
+        oy = y0 + (tile_h - nh) // 2
+        cv2.rectangle(canvas, (x0, y0), (x0 + tile_w, y0 + tile_h), (215, 215, 215), 1)
+        canvas[oy:oy + nh, ox:ox + nw] = resized
+        cap = f"{name}  ({w}x{h})"
+        cv2.putText(canvas, cap, (x0 + 4, y0 + tile_h + 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (40, 40, 40), 1, cv2.LINE_AA)
+    imwrite_unicode(out_path, canvas)

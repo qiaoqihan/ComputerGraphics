@@ -572,8 +572,9 @@ def build_scene(root: Path, scene: str) -> None:
          "scale_basis": "YOLO 未覆盖类别 -> 人工补标；21×11.5×8.5cm，顶面纹理取自俯拍"},
         {"id": "mug", "label": "mug", "source": "tripo3d", "model_file": "assets_raw/mug/mug.obj",
          "scale_basis": "外部异形资产（模拟 Tripo 带贴图 OBJ）：按俯拍 2D 框长边 8.5cm 等比缩放，高度由资产自身比例得出"},
-        {"id": "mouse", "label": "mouse", "source": "procedural", "shape": "ellipsoid",
-         "height_cm": 3.5, "scale_basis": "程序化椭球：11×6.2×3.5cm"},
+        {"id": "mouse", "label": "mouse", "source": "procedural", "shape": "mouse",
+         "height_cm": 3.5, "textures": {"top": "auto"},
+         "scale_basis": "程序化鼠标外形（超椭圆轮廓+圆顶+滚轮）：11×6.2×3.5cm，顶面纹理取自俯拍"},
     ]
     spec = {
         "scene": scene,

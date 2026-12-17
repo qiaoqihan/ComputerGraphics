@@ -121,11 +121,13 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
         dims.update({"base_thickness": bt, "screen_height": sh, "screen_tilt_deg": tilt,
                      "height": float(height if height is not None else bt + sh * math.cos(math.radians(tilt)))})
         return dims["height"], dims
-    if shape in ("box", "book", "phone", "tissue_box"):
+    if shape in ("box", "book", "phone", "tissue_box", "mouse"):
         h = height if height is not None else (
             thickness if thickness is not None else DEFAULT_HEIGHTS_CM.get(label, DEFAULT_HEIGHTS_CM["default"]))
         if label and label in DEFAULT_HEIGHTS_CM and height is None and thickness is None:
             h = DEFAULT_HEIGHTS_CM[label]
+        if shape == "mouse" and height is None and thickness is None:
+            h = DEFAULT_HEIGHTS_CM["mouse"]
         dims["height"] = float(h)
         return float(h), dims
     if shape == "cylinder":

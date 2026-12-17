@@ -74,8 +74,14 @@ def _polygon_from_mask(mask_xy: np.ndarray) -> list[list[float]] | None:
 
 def detect_objects(image_path: str | Path, model_path: str | Path,
                    conf: float = 0.25, iou: float = 0.5,
-                   device: str | None = None) -> list[dict[str, Any]]:
-    """运行 YOLOv8 检测/分割。需要已安装 ultralytics 且权重文件存在。"""
+                   device: str | None = None,
+                   imgsz: int | None = 1280) -> list[dict[str, Any]]:
+    """运行 YOLOv8 检测/分割。需要已安装 ultralytics 且权重文件存在。
+
+    imgsz 默认 1280（而非 ultralytics 默认 640）：高分辨率俯拍照片（如 2848×1600）
+    缩到 640 后显示器/键盘等细节易漏检；实测 1280 可在保持 CPU 推理 <0.5s 的同时
+    稳定召回 tv(显示器) 与 keyboard。传 None 使用 ultralytics 默认值。
+    """
     from ultralytics import YOLO
 
     mp = Path(model_path)
@@ -85,6 +91,8 @@ def detect_objects(image_path: str | Path, model_path: str | Path,
     model = YOLO(str(mp))  # 传本地路径，避免自动下载
     kwargs: dict[str, Any] = dict(source=str(image_path), conf=conf, iou=iou,
                                   verbose=False, save=False)
+    if imgsz:
+        kwargs["imgsz"] = int(imgsz)
     if device:
         kwargs["device"] = device
     results = model.predict(**kwargs)

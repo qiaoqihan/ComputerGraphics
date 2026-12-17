@@ -331,6 +331,53 @@ class TestAssetAndValidate(unittest.TestCase):
             rep = validate_scene_dir(sd)
             self.assertTrue(rep["ok"], f"{scene}: {rep.get('errors')}")
 
+    def test_uv_preserving_decimation(self):
+        """带 UV 的网格减面后，UV 需要通过重心坐标重投影保留（不能丢贴图）。"""
+        import trimesh
+        from PIL import Image
+        from tabletop_pipeline.asset_norm import normalize_asset, transfer_uv_barycentric
+
+        # 1) 解析 UV 校验：icosphere 解析球面 UV 与重投影结果对比
+        src = trimesh.creation.icosphere(subdivisions=4, radius=5.0)  # 5120 面
+        v = np.asarray(src.vertices)
+        uv = np.stack([
+            np.arctan2(v[:, 2], v[:, 0]) / (2.0 * np.pi) + 0.5,
+            np.arcsin(np.clip(v[:, 1] / 5.0, -1.0, 1.0)) / np.pi + 0.5,
+        ], axis=1)
+        src.visual = trimesh.visual.TextureVisuals(uv=uv)
+        dec = src.simplify_quadric_decimation(face_count=1200)
+        tuv, max_dev = transfer_uv_barycentric(v, np.asarray(src.faces), uv,
+                                              np.asarray(dec.vertices))
+        self.assertLess(max_dev, 0.2)
+        dv = np.asarray(dec.vertices)
+        ref_uv = np.stack([
+            np.arctan2(dv[:, 2], dv[:, 0]) / (2.0 * np.pi) + 0.5,
+            np.arcsin(np.clip(dv[:, 1] / 5.0, -1.0, 1.0)) / np.pi + 0.5,
+        ], axis=1)
+        du = np.abs(tuv - ref_uv)
+        du[:, 0] = np.minimum(du[:, 0], 1.0 - du[:, 0])
+        self.assertLess(float(du.mean()), 0.02)
+        self.assertLess(float(np.percentile(du, 95)), 0.03)
+
+        # 2) 端到端：带贴图 GLB 经 normalize_asset 减面后仍保留 UV/贴图
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            mat = trimesh.visual.material.SimpleMaterial(
+                image=Image.fromarray(np.full((64, 64, 3), 180, dtype=np.uint8)))
+            src.visual = trimesh.visual.TextureVisuals(uv=uv, material=mat)
+            glb = td / "sphere.glb"
+            trimesh.Scene(geometry={"sphere": src}).export(glb)
+            info = normalize_asset(glb, td / "out", "sphere", target_long_cm=10.0, max_faces=300)
+            self.assertTrue(info["has_uv"])
+            self.assertLessEqual(info["faces"], 300)
+            self.assertIsNotNone(info["texture_file"])
+            self.assertTrue((td / "out" / info["texture_file"]).exists())
+            self.assertTrue(any("保 UV 减面" in w for w in info["warnings"]))
+            obj_lines = (td / "out" / info["obj_file"]).read_text(encoding="utf-8").splitlines()
+            n_v = sum(1 for ln in obj_lines if ln.startswith("v "))
+            n_vt = sum(1 for ln in obj_lines if ln.startswith("vt "))
+            self.assertEqual(n_v, n_vt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -4,7 +4,8 @@
 处理：
 1. 读入网格（trimesh），支持 Z 轴朝上自动转 Y 轴朝上；
 2. 可选绕 Y 轴的资产朝向补偿（asset_yaw_offset_deg，使物体"正面"朝向 -Z，即局部 +Z 为正面）；
-3. 清理退化面；若面数超过 max_faces 且允许，则做二次误差减面（纹理资产默认不强行减面，避免丢 UV）；
+3. 清理退化面；若面数超过 max_faces，则做二次误差减面：带贴图资产默认使用
+   "最近表面点 + 重心坐标"UV 重投影保住 UV（不再跳过减面），无法重投影时才保留原网格；
 4. 归一化：XZ 居中、底面 y=0，长边缩放至布局阶段测得的真实尺寸（cm）；
 5. 以 Dandelion 单位（1 单位 = 10 cm）重写 OBJ/MTL/PNG（g <name> 与 metadata 键一致）。
 """
@@ -71,6 +72,142 @@ def load_mesh_any(path: str | Path):
     if not isinstance(mesh, trimesh.Trimesh):
         raise ValueError(f"无法解析为三角网格: {p}")
     return mesh
+
+
+def _closest_point_on_tris(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray):
+    """向量化求点 p 到三角形 (a,b,c) 的最近点及重心坐标（Ericson 算法）。
+
+    p: (N,3)；a/b/c: (N,M,3)。返回 (closest (N,M,3), bary (N,M,3))。
+    """
+    ab = b - a
+    ac = c - a
+    ap = p[:, None, :] - a
+    d1 = np.einsum("nmk,nmk->nm", ab, ap)
+    d2 = np.einsum("nmk,nmk->nm", ac, ap)
+    bp = p[:, None, :] - b
+    d3 = np.einsum("nmk,nmk->nm", ab, bp)
+    d4 = np.einsum("nmk,nmk->nm", ac, bp)
+    cp = p[:, None, :] - c
+    d5 = np.einsum("nmk,nmk->nm", ab, cp)
+    d6 = np.einsum("nmk,nmk->nm", ac, cp)
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    denom = va + vb + vc
+    inv = 1.0 / np.where(np.abs(denom) > 1e-20, denom, 1.0)
+    v = vb * inv
+    w = vc * inv
+    u = 1.0 - v - w
+    u_out, v_out, w_out = u.copy(), v.copy(), w.copy()
+
+    def _safe_div(num, den):
+        return num / np.where(np.abs(den) > 1e-20, den, 1.0)
+
+    m = (d1 <= 0) & (d2 <= 0)
+    u_out[m], v_out[m], w_out[m] = 1.0, 0.0, 0.0
+    m = (d3 >= 0) & (d4 <= d3)
+    u_out[m], v_out[m], w_out[m] = 0.0, 1.0, 0.0
+    m = (d6 >= 0) & (d5 <= d6)
+    u_out[m], v_out[m], w_out[m] = 0.0, 0.0, 1.0
+    m = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    t = _safe_div(d1, d1 - d3)
+    u_out[m], v_out[m], w_out[m] = (1.0 - t)[m], t[m], 0.0
+    m = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    t = _safe_div(d2, d2 - d6)
+    u_out[m], v_out[m], w_out[m] = (1.0 - t)[m], 0.0, t[m]
+    m = (va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0)
+    t = _safe_div(d4 - d3, (d4 - d3) + (d5 - d6))
+    u_out[m], v_out[m], w_out[m] = 0.0, (1.0 - t)[m], t[m]
+    q = a * u_out[..., None] + b * v_out[..., None] + c * w_out[..., None]
+    return q, np.stack([u_out, v_out, w_out], axis=-1)
+
+
+def transfer_uv_barycentric(src_V: np.ndarray, src_F: np.ndarray, src_UV: np.ndarray,
+                            query_V: np.ndarray, k: int = 10) -> tuple[np.ndarray, float]:
+    """把原网格顶点 UV 通过"最近表面点 + 重心坐标插值"转移到新顶点（减面后保 UV）。
+
+    trimesh/fast-simplification 的二次误差减面只输出顶点与面，会丢弃 UV；
+    对新顶点 p，在原始表面找最近点 q = u·A + v·B + w·C（所在原三角形），
+    则 UV(p) = u·UV(A) + v·UV(B) + w·UV(C)。用 scipy cKDTree 在
+    (原顶点 + 面重心) 上找 k 近邻候选三角形，再精确求最近点，避免 O(N·M) 暴力。
+    返回 (新 UV (N,2), 最大最近点距离)。
+    """
+    try:
+        from scipy.spatial import cKDTree
+    except Exception as e:  # pragma: no cover
+        raise RuntimeError("UV 重投影需要 scipy（pip install scipy）") from e
+
+    V = np.asarray(src_V, dtype=np.float64)
+    F = np.asarray(src_F, dtype=np.int64)
+    UV = np.asarray(src_UV, dtype=np.float64)
+    Q = np.asarray(query_V, dtype=np.float64)
+    nv = len(V)
+    if nv == 0 or len(F) == 0 or len(Q) == 0:
+        return np.zeros((len(Q), 2), dtype=np.float64), 0.0
+
+    # 顶点 -> 相邻面（CSR 结构）
+    incident: list[list[int]] = [[] for _ in range(nv)]
+    for fi, tri in enumerate(F):
+        incident[int(tri[0])].append(fi)
+        incident[int(tri[1])].append(fi)
+        incident[int(tri[2])].append(fi)
+    deg = np.array([len(x) for x in incident], dtype=np.int64)
+    off = np.zeros(nv + 1, dtype=np.int64)
+    off[1:] = np.cumsum(deg)
+    flat = np.array([fi for lst in incident for fi in lst], dtype=np.int64)
+
+    centroids = V[F].mean(axis=1)
+    tree = cKDTree(np.vstack([V, centroids]))
+    kk = int(min(max(1, k), len(V) + len(F)))
+    _, idx = tree.query(Q, k=kk)
+    if kk == 1:
+        idx = idx[:, None]
+
+    best_d = np.full(len(Q), np.inf, dtype=np.float64)
+    best_uv = np.zeros((len(Q), 2), dtype=np.float64)
+
+    def _update(sel: np.ndarray, cand_faces: np.ndarray) -> None:
+        if len(sel) == 0:
+            return
+        cf = np.asarray(cand_faces, dtype=np.int64)
+        tri = F[cf]
+        a = V[tri[..., 0]]
+        b = V[tri[..., 1]]
+        c = V[tri[..., 2]]
+        q, bary = _closest_point_on_tris(Q[sel], a, b, c)
+        dd = np.linalg.norm(q - Q[sel][:, None, :], axis=-1)
+        m = np.argmin(dd, axis=1)
+        rows = np.arange(len(sel))
+        md = dd[rows, m]
+        better = md < best_d[sel]
+        if np.any(better):
+            rs = rows[better]
+            qsel = sel[rs]
+            fsel = cf[rs, m[better]]
+            wsel = bary[rs, m[better]]
+            tri_uv = UV[F[fsel]]
+            best_uv[qsel] = np.einsum("nk,nkc->nc", wsel, tri_uv)
+            best_d[qsel] = md[better]
+
+    for j in range(kk):
+        ids = idx[:, j]
+        # 1) 最近的是原顶点：收集其所有相邻面，按度数分组向量化
+        vi = np.where(ids < nv)[0]
+        if len(vi):
+            vids = ids[vi]
+            for dval in np.unique(deg[vids]):
+                if dval <= 0:
+                    continue
+                mask = deg[vids] == dval
+                sel = vi[mask]
+                vv = vids[mask]
+                starts = off[vv][:, None] + np.arange(int(dval))[None, :]
+                _update(sel, flat[starts])
+        # 2) 最近的是面重心：直接把该面作为候选
+        ci = np.where(ids >= nv)[0]
+        if len(ci):
+            _update(ci, (ids[ci] - nv)[:, None])
+    return best_uv, float(np.max(best_d)) if len(best_d) else 0.0
 
 
 def _extract_texture(mesh) -> tuple[np.ndarray | None, bool]:
@@ -165,8 +302,26 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
     # 4) 面数控制（减少 GPU/软光栅负担；组内建议单物体 5k-15k，本管线默认上限 12k）
     out_faces = int(len(F))
     if max_faces and len(F) > max_faces:
-        can_decimate = (not has_uv) or allow_texture_drop_on_decimate
-        if can_decimate:
+        has_vertex_uv = UV is not None and len(UV) == len(V)
+        can_preserve_uv = has_vertex_uv and (not allow_texture_drop_on_decimate)
+        can_decimate = (not has_uv) or allow_texture_drop_on_decimate or can_preserve_uv
+        if can_preserve_uv:
+            # 带贴图资产：减面后用重心坐标重投影恢复新顶点的 UV
+            try:
+                tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
+                dec = tmp.simplify_quadric_decimation(face_count=int(max_faces))
+                V_new = np.asarray(dec.vertices, dtype=np.float64)
+                F_new = np.asarray(dec.faces, dtype=np.int64)
+                UV_new, max_dev = transfer_uv_barycentric(V, F, UV, V_new)
+                V, F, UV = V_new, F_new, UV_new
+                out_faces = int(len(F))
+                warnings.append(
+                    f"已保 UV 减面 {orig_faces} -> {out_faces}"
+                    f"（UV 重心坐标重投影，最大表面偏差 {max_dev:.4g} 模型单位）")
+            except Exception as e:  # pragma: no cover
+                warnings.append(f"保 UV 减面失败（忽略，保留原网格）: {e}")
+                out_faces = int(len(F))
+        elif can_decimate:
             try:
                 tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
                 if UV is not None and len(UV) == len(V):
@@ -187,8 +342,8 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
                 out_faces = int(len(F))
         else:
             warnings.append(
-                f"面数 {len(F)} 超过 max_faces={max_faces}，但资产带贴图；为避免减面丢失 UV，"
-                "保留原面数。建议在 Tripo/混元导出时选择低面数，或设置 allow_texture_drop_on_decimate。")
+                f"面数 {len(F)} 超过 max_faces={max_faces}，但资产带贴图且无法重投影 UV，"
+                "保留原面数。建议在 Tripo/混元导出时选择低面数。")
             out_faces = int(len(F))
 
     # 5) 归一化：XZ 居中、底面 y=0、长边 = target_long_cm

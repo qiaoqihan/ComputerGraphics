@@ -11,18 +11,18 @@
 | 能力 | 实现位置 | 说明 |
 |---|---|---|
 | 俯拍桌面四角单应性校正 | `homography.py` | `top.jpg` 四角 → 桌面世界平面 (X,Z) cm；输出 `top_rectified.png` 与 H 矩阵 |
-| YOLOv8 检测/实例分割 | `detect.py` | 本地权重 `yolov8n-seg.pt`（优先）/`yolov8n.pt`；COCO → 组内语义（如 `tv→monitor`、`potted plant→plant`）；分割 mask 多边形给真实轮廓 |
+| YOLOv8 检测/实例分割 | `detect.py` | 本地权重 `yolov8n-seg.pt`（优先）/`yolov8n.pt`；**默认 `imgsz=1280`**（`--imgsz` 可调），显著改善大俯拍图中显示器/键盘召回；COCO → 组内语义（如 `tv→monitor`、`potted plant→plant`）；分割 mask 多边形给真实轮廓 |
 | 人工交互补标 | `annotate.py` | 桌面四角、2D 框、yaw、尺寸覆盖、纹理四边形（如屏幕）、相机验证点；交互点击 + 非交互命令行两种方式 |
 | 2D 框/轮廓 → 真实底面尺寸与朝向 | `layout.py` + `geometry.py` + `homography.py` | 单应映射；对有 yaw 的轴对齐框用 `A,B` 联立反解 OBB 长宽；yaw 四邻域归一化（width≥depth，局部 X 为长边） |
 | 贴地 / 堆叠 / 防碰撞 / 边界 | `layout.py` | `on_top_of` 递归求 base_y（移动支撑物带动上方物体）；SAT 分离轴 + 最小穿透轴推开（考虑边界可行性）；桌面边界夹取 |
 | view1 相机对齐 | `camera.py` | 桌面四角 `solvePnP(IPPE)` 两解按重投影误差 + 相机在桌面上方 + +Z 侧选解；输出 Dandelion `main_camera`，含重投影误差、roll 误差、留出验证点误差 |
-| 规则物体程序化 OBJ/UV | `procedural.py` + `obj_writer.py` | desk（桌板+4 腿）、laptop（底座+倾斜屏幕）、box 类（书/手机/纸巾盒/显示器等）、cylinder（杯/瓶/盆栽）、ellipsoid（鼠标等）；带 Atlas 贴图/纯材质 |
-| 实拍照片裁图作为贴图 | `textures.py` | 顶面按 footprint 从校正俯视图裁切；屏幕等斜视面从照片按四边形透视裁切；侧面取均值纯色 |
-| 外部 OBJ 减面与归一化 | `asset_norm.py` | trimesh 读入（OBJ/GLB/PLY），Z-up 自动转 Y-up，可选 yaw 补偿；XZ 居中、底 y=0、长边定尺度；带 UV 资产默认不减面（防止丢 UV），无贴图超限则二次误差减面 |
+| 规则物体程序化 OBJ/UV | `procedural.py` + `obj_writer.py` | desk（倒角桌板+4 腿）、laptop（倒角底座+边框屏幕+转轴）、book/phone/box/tissue_box（倒角盒体 + 分材质侧面 + 抽纸曲面）、mouse（超椭圆圆顶 + 滚轮）、cylinder/ellipsoid；带 Atlas 贴图/纯材质 |
+| 实拍照片裁图作为贴图 | `textures.py` | 顶面按 footprint 从校正俯视图裁切；屏幕等斜视面从照片按四边形透视裁切；侧面按物体类型生成书页切口/金属中框/渐变纹理 |
+| 外部 OBJ 减面与归一化 | `asset_norm.py` | trimesh 读入（OBJ/GLB/PLY），Z-up 自动转 Y-up，可选 yaw 补偿；**带贴图资产用"最近表面点+重心坐标"UV 重投影保 UV 减面**；XZ 居中、底 y=0、长边定尺度 |
 | Dandelion 场景导出 | `export_scene.py` | `metadata.json`（`camera/main_camera/lights/groups`）+ `00_desk.obj/.mtl/_tex.png` + `01_xxx...`；1 单位 = 10 cm |
-| 过程可视化与定量报告 | `visualize.py` + `run_pipeline.py` | 校正图、检测图、俯视布局图、相机重投影图、布局叠加图、验证点误差图；`camera_metrics.json/layout_report.json/validation.json` |
+| 过程可视化与定量报告 | `visualize.py` + `preview.py` + `run_pipeline.py` | 校正图、检测图、俯视布局图、相机重投影图、布局叠加图、验证点误差图、**图集贴图预览、带贴图的软件光栅预览图**；`camera_metrics.json/layout_report.json/validation.json` |
 | 场景自检 | `validate.py` | 按 Dandelion 源码加载逻辑检查 metadata、OBJ 网格名与 `objects_info` 键对应、材质名非 `DefaultMaterial`、`map_Kd` 贴图存在、四元数单位长度、布局碰撞等 |
-| 测试 | `tests/test_math.py`、`tests/make_synth_scene.py` | 9 项数学/管线单测；合成两套场景端到端回归 |
+| 测试 | `tests/test_math.py`、`tests/make_synth_scene.py` | 10 项数学/管线单测（含 UV 保真减面）；合成两套场景端到端回归 |
 
 **模块依赖关系**：`run_pipeline → prepare（homography/detect/visualize）→ build（layout → textures/procedural/asset_norm → camera → export_scene → validate）`；`annotate` 独立读写 `annotations/<scene>.json`。
 
@@ -63,7 +63,7 @@
   & 'D:\PythonSource\py312\python.exe' -m pip install -r tools\tabletop_pipeline\requirements.txt
   ```
 
-- 实测版本：numpy 2.5.4 / opencv-python 5.1.0.95 / Pillow 13.0.0 / matplotlib 3.11.2 / trimesh 5.2.5 / fast-simplification 0.2.0 / ultralytics 8.4.244 / torch 2.14.1+cu130。
+- 实测版本：numpy 2.5.4 / opencv-python 5.1.0.95 / Pillow 13.0.0 / matplotlib 3.11.2 / trimesh 5.2.5 / fast-simplification 0.2.0 / scipy 1.18.1 / ultralytics 8.4.244 / torch 2.14.1+cu130。
 - 运行前设置模块路径：
 
   ```powershell
@@ -114,7 +114,7 @@ $root = 'D:\Documents\ComputerGraphics\TabletopHW'
 & $py -m tabletop_pipeline.run_pipeline --root $root validate --scene main_desk
 ```
 
-无 YOLO 环境（如仅人工补标/合成自测）在 `prepare/all` 加 `--no-yolo`；全部检测不到时可在 `objects_spec.json` 给 `fallback_position_cm`/`fallback_footprint_cm` 兜底，或全部用 `manual_boxes`。
+无 YOLO 环境（如仅人工补标/合成自测）在 `prepare/all` 加 `--no-yolo`；检测默认推理分辨率 `--imgsz 1280`（大图可试 1600，CPU 显存有限时可降回 960/640）；全部检测不到时可在 `objects_spec.json` 给 `fallback_position_cm`/`fallback_footprint_cm` 兜底，或全部用 `manual_boxes`。
 
 **关键提示（实拍标注）**：高角度照片存在透视视差，桌面上的高物体（纸巾盒、水杯、盆栽、叠盒）顶部远离底部投影。**人工补标框请框“与桌面接触的底面轮廓”，不要把物体竖起的部分/高度全框进去**，否则映射到桌面平面的 footprint 会明显偏大并触发防碰撞大位移警告。若 `layout_report.json` 出现 `needs_review`，先检查 03_layout_topview.png 的底面框尺寸。
 
@@ -177,7 +177,7 @@ $root = 'D:\Documents\ComputerGraphics\TabletopHW'
 
 - `source` 含 `model_file` 且非 `procedural` 即按外部资产处理（高/深度比例取 `inspect_asset_dims` 的 `aspect_height_over_long`，若与检测深度相差>20% 则取较大 depth 并警告）。
 - 常用可选字段：`size_cm:[w,d]`、`width_cm`、`depth_cm`、`height_cm`、`position_cm:[x,z]`、`yaw_deg`、`detection_index`、`match_labels`、`material:{color,ks,ns}`、`textures:{top:"auto"|"default"|"quad:<name>"|path, screen/front:...}`、`allow_texture_drop_on_decimate`、`max_faces`、`fallback_position_cm`、`fallback_footprint_cm`。
-- 程序化 `shape`：`desk / laptop / book / phone / tissue_box / cylinder / ellipsoid / box`；缺省按 label 关键词推断（`infer_shape`）。默认高度表 `DEFAULT_HEIGHTS_CM`：laptop 2.0(+screen_h·cos tilt)、book 2.0、phone 0.8、tissue_box 9.0、mug 9.5、mouse 3.5、default 5.0；ellipsoid 用 `height_cm` 或默认 5.0。
+- 程序化 `shape`：`desk / laptop / book / phone / tissue_box / cylinder / ellipsoid / mouse / box`；缺省按 label 关键词推断（`infer_shape`，`mouse` 默认生成鼠标外形而非椭球）。默认高度表 `DEFAULT_HEIGHTS_CM`：laptop 2.0(+screen_h·cos tilt)、book 2.0、phone 0.8、tissue_box 9.0、mug 9.5、mouse 3.5、default 5.0；ellipsoid 用 `height_cm` 或默认 5.0。
 
 ---
 
@@ -224,18 +224,24 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 - 指标：四角重投影误差（mean/rmse/max）、与 Dandelion `right=up×inv_dir` 约定比较的 roll 误差、留出验证点 `eval_points` 误差（关键点：**验证点必须是独立于四角、带世界坐标的点击点**）。
 - 无 `view1_corners` 时使用兜底相机（`pos=[0, max(9,du·1.35), max(12,du·2.1+2)]`，fov 55°，看向桌面中心），不伪造重投影指标。
 
-### 7.5 程序化 OBJ / UV / 实拍贴图
+### 7.5 程序化 OBJ / UV / 实拍贴图（已做外观增强）
 
-- 每个程序化物体生成带法线朝向正确的三角网格与 UV；图集 Atlas：
-  - 顶面 768×512：从校正俯视图按物体 footprint 逆变换/裁切（`top:"auto"`）或实拍裁图/纯色；
-  - 侧面纯色条（均值色）；桌面板 1024 高（顶面整张 `rect_top`，右侧 256 px 木色侧条）。
-- laptop：底座 `thickness_cm` + 屏幕面板（`sw=0.92·w`，厚 0.25 cm，后倾 `screen_tilt_deg`），总高 `thickness + screen_h·cos(tilt)`；屏幕默认 `quad:laptop_screen`（从 view1 四角透视裁切，可换成实拍/生成屏幕图），键盘面 `top:"auto"`。
-- tissue_box 顶面自动画抽纸开口椭圆；cylinder/ellipsoid 为纯材质（MTL `Kd/Ks/Ns`），`up=0.16` 等细节参数按形状固定。
+- 每个程序化物体生成三角网格与 UV，图集 Atlas 统一为 1536×512（桌面为 `top_w+256`×1024，鼠标为 1024×512）：
+  - **顶面** 768×512：从校正俯视图按物体 footprint 裁切（`top:"auto"`）或实拍裁图/默认纹理；
+  - **侧面** 256×512：按物体类型生成，不再是一块纯色——书 = 米白纸页切口+上下封面薄边+页层线；手机 = 金属渐变+侧键高光；纸巾盒/盒体 = 明暗渐变；桌面 = 木色侧条；
+  - **倒角条 / 细节** 256×512 纯色或纸张白色。
+- **倒角盒体** `add_beveled_box`：6 个内缩主面 + 12 条棱倒角 + 8 个角三角（44 面/盒），书 0.14 cm、手机 0.20 cm、纸巾盒 0.30 cm、桌板 0.5 cm 倒角；棱角在 Phong 光照下产生真实高光边，避免尖角塑料块。
+- **laptop**：倒角底座（136 面）+ 倾斜屏幕面板；屏幕正面拆成实拍屏幕纹理 + 四周深色边框条（同平面不重叠）；根部加圆柱转轴（`add_cylinder_between`）；键盘默认纹理含键帽网格与触控板；总高 `thickness + screen_h·cos(tilt)`。
+- **tissue_box**：顶面自动画抽纸开口椭圆，并从开口长出两层双面褶皱纸巾曲面（`add_tissue_sheet`，约 376 面），解决纯盒子辨识度低的问题。
+- **mouse**（`mouse` 形状）：超椭圆平面轮廓（指数 2.6）+ 前低后高圆顶，顶面 UV 用平面投影与俯拍裁图对齐（TL=(-x,-z)），前部加独立滚轮圆柱；默认顶面纹理含左右键分缝、滚轮槽、掌心高光；约 1032 面。
+- desk：倒角桌板 + 4 条桌腿（92 面）；cylinder 40 段平滑圆柱（160 面）；ellipsoid 32×14 平滑椭球（832 面）。
 
 ### 7.6 外部资产（Tripo / 混元）减面与归一化
 
 - 读入 OBJ/GLB/PLY（trimesh）；`up_axis:"Z"` 时左乘 `[[1,0,0],[0,0,-1],[0,1,0]]` 转 Y-up；再绕 Y 旋转 `asset_yaw_offset_deg` 对齐“正面朝 +Z”。
-- 清理零面积面；若面数 > `max_faces`（默认 12000，spec 可覆盖）且资产无贴图或允许丢弃 UV，则 trimesh 二次误差减面；**带贴图资产默认保留原面数并 warning**（建议 Tripo/混元导出时选低/中模，或设 `allow_texture_drop_on_decimate`）。
+- 清理零面积面；若面数 > `max_faces`（默认 12000，spec 可覆盖）：
+  - **带 UV/贴图资产**：`fast-simplification` 二次误差减面后，对每个新顶点在原表面找最近点（`scipy.spatial.cKDTree` 在“原顶点+面重心”上找 k=10 候选三角形，精确求最近点），用重心坐标插值原三角形 UV（`transfer_uv_barycentric`），**减面同时保住 UV 与贴图**；单元测试中 icosphere 5120→1200 面重构 UV 与解析球面 UV 的平均误差 < 0.02（实测 0.0015）。
+  - 无贴图资产或显式 `allow_texture_drop_on_decimate: true`：走 trimesh 普通减面（允许丢 UV）。
 - 归一化：XZ 居中、底 y=0、长边缩放到布局阶段测得的真实长边；若归一化后深度方向比 X 长，导出时自动补 90° 使资产长边对齐局部 X；写出 `o/g <name>`、`mtllib`、`vt`、MTL `map_Kd <stem>_tex.png`。
 - 若 metadata 中外部资产的 `height_cm` 测得与资产长宽比不一致，可在 spec 用 `height_cm` 显式指定或在布局报告里核对。
 
@@ -265,6 +271,8 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 | `04_camera_reprojection.jpg` | view1 上重投影：桌面四角投影像素 vs 点击像素、相机中心/视线示意 |
 | `05_layout_on_view1.jpg` | view1 上叠加所有物体 3D 线框（按布局尺寸/高度/yaw 投影），用于检查对位与尺度 |
 | `06_eval_points.jpg` | 留出验证点：点击位置 vs 相机重投影位置及误差（px） |
+| `07_textures_preview.png` | 场景所有导出贴图/图集的拼图预览（物体 id + 分辨率），快速检查贴图内容 |
+| `08_textured_preview.png` | **不依赖 A 的 Dandelion 扩展**：`preview.py` 读取 metadata 相机与导出 OBJ/MTL/PNG，用带贴图+z-buffer+Lambert 光照的轻量软件光栅器渲染的预览图，可直接核对 UV 朝向、倒角与整体外观 |
 | `camera_metrics.json` | 相机内参、位姿、重投影 mean/rmse/max、各角误差、roll 误差、验证点误差、是否有效 |
 | `layout_report.json` | 场景汇总：每个物体中心/底面/高度/宽深/yaw/来源/调整量/needs_review、未匹配检测、碰撞、校验结果 |
 | `validation.json` | 导出目录自检结果（同 `work/<scene>/validation.json`） |
@@ -275,8 +283,10 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 | 场景 | 物体数 | 总面数 | 相机重投影 mean/rmse/max (px) | roll 误差 | 留出验证点 mean/max (px) | 布局碰撞 | 校验 |
 |---|---|---|---|---|---|---|---|
-| `main_desk`（宿舍书桌：笔记本/两本书堆叠/手机/纸巾盒/杯子/鼠标） | 7 + 桌面 | 1156 | 0.001 / 0.001 / 0.001 | 0.000° | 0.003 / 0.006 | 0 | PASS (0 error / 0 warn) |
-| `generalize_desk`（改摆放与朝向，同脚本重跑） | 7 + 桌面 | 1156 | 0.001 / 0.001 / 0.001 | 0.000° | 0.004 / 0.007 | 0 | PASS (0 error / 0 warn) |
+| `main_desk`（宿舍书桌：笔记本/两本书堆叠/手机/纸巾盒/杯子/鼠标） | 7 + 桌面 | 1960 | 0.001 / 0.001 / 0.001 | 0.000° | 0.003 / 0.006 | 0 | PASS (0 error / 0 warn) |
+| `generalize_desk`（改摆放与朝向，同脚本重跑） | 7 + 桌面 | 1960 | 0.001 / 0.001 / 0.001 | 0.000° | 0.004 / 0.007 | 0 | PASS (0 error / 0 warn) |
+
+（外观增强前总面数 1156，增强后 1960：桌面 92、笔记本 136、书 44×2、手机 44、纸巾盒 376、杯子 192、鼠标 1032；仍远低于 12000/物体上限。）
 
 尺寸/朝向恢复：笔记本 35.0×24.0 cm yaw 8°、书 21.0×14.8 cm、手机 15.0×7.2 cm、纸巾盒 21.0×11.5 cm、杯子 8.5×8.5×9.5 cm（外部资产归一化）、鼠标 11.0×6.2 cm、叠放书 `base_y=2.0 cm`；均与合成真值一致（误差 < 0.01 cm / 0.01°）。
 
@@ -284,17 +294,18 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 从 TabletopGen 仓库下载 `real_image_4.png`（2848×1600，桌面+显示器/键盘/鼠标/纸巾盒/盒子/盆栽/香蕉/水杯），临时工作根 `demo_real/` 上执行完整 `prepare → 人工补标 → build`：
 
-- YOLOv8n-seg（conf 0.25）检出 7 个候选：`vase 0.91`、`banana 0.84`、`potted plant 0.60 / 0.32`、`mouse 0.59`、`remote 0.43`（实为键盘）、`book 0.37`（三只叠盒），均带 mask 多边形（`mouse` 得到 yaw 78°、`banana` 60°）。
+- 旧配置（ultralytics 默认 `imgsz=640`，conf 0.25）检出 7 个候选：`vase 0.91`、`banana 0.84`、`potted plant 0.60 / 0.32`、`mouse 0.59`、`remote 0.43`（实为键盘）、`book 0.37`（三只叠盒）；显示器漏检、键盘误检为 remote。
+- **优化后（默认 `imgsz=1280`，conf 0.25，CPU 推理约 0.3 s）检出 9 个候选**：`vase 0.87`、`banana 0.84`、**`tv 0.84 → monitor`（显示器）**、`mouse 0.78`、`vase 0.66`、**`keyboard 0.65`（键盘）**、`potted plant 0.53 / 0.43`、`vase 0.32`；即无需人工补标即可自动命中显示器和键盘（原始标注中这两项的人工框可省略），所有候选仍带 mask。
 - 用 `annotate.py` 非交互命令写入桌面四角 + 6 个人工补标框（显示器、键盘、纸巾盒、叠盒、盆栽、水杯底面），验证了「人工补标优先于 YOLO、未匹配检测记录到 `unmatched_detections`、mask 转为平面足迹」的合并路径。
-- 结果：8 物体 + 桌面导出，总面数 2092，`validate_scene_dir` **PASS**（errors=0，warnings=3 均为 `needs_review` 提示）；无 view1 时正确使用兜底相机并提示，不伪造重投影误差。
+- 结果：8 物体 + 桌面导出，总面数 2784（鼠标已切换到新程序化 `mouse` 形状），`validate_scene_dir` **PASS**（errors=0，warnings=3 均为 `needs_review` 提示）；无 view1 时正确使用兜底相机并提示，不伪造重投影误差。
 - 该照片仅用于验证真实照片上的检测/分割/补标合并链路，非组内采集素材；且由于四角与补标框为目测估计，布局物体位置/尺寸不具精度意义。实测也暴露出高角度视差问题：把高物体整块框入会使平面 footprint 偏大（详见第 9 节）。
 
-### Dandelion 2.0.0 预编译版实测（2026-12-17）
+### Dandelion 2.0.0 预编译版实测（2026-12-17，外观增强后复测）
 
-用 `D:\Documents\ComputerGraphics\dandelion-2.0.0-windows-x64\dandelion.exe`（复制到 `TabletopHW\dandelion_run\` 运行，保持只读目录不动）从 `File → Open Scene` 依次打开两套导出场景的纯英文副本 `dandelion_run\scenes\main_desk` 与 `scenes\generalize_desk`：
+用 `D:\Documents\ComputerGraphics\dandelion-2.0.0-windows-x64\dandelion.exe`（复制到 `TabletopHW\dandelion_run\` 运行，保持只读目录不动）从 `File → Open Scene` 打开导出场景的纯英文副本 `dandelion_run\scenes\main_desk`：
 
-- 日志两次均输出 `scene loaded, 8/8 group(s) imported`，**无任何 error/warn**；每个 OBJ 的 mesh 名、面数与导出报告一致（desk 60、laptop 24、book1 12、book2 12、phone 12、tissue_box 12、mug 192、mouse 832 faces）。
-- 视口截图确认：8 个物体全部可见，位置/朝向/堆叠（两本书叠放）、尺寸比例与 `03_layout_topview.png` 一致；相机为 view1 solvePnP 给出的 4:3 视角（桌面居中、+Z 前方）；area/point 灯光正常照亮（无崩溃/无异常黑影）。
+- 日志输出 `scene loaded, 8/8 group(s) imported`，**无任何 error/warn**；导入面数与导出报告一致（desk 92、laptop 136、book1 44、book2 44、phone 44、tissue_box 376、mug 192、mouse 1032；鼠标 BVH 2063 boxes）。
+- 视口截图确认：8 个物体全部可见，位置/朝向/堆叠（两本书叠放）、尺寸比例与 `03_layout_topview.png` 一致；纸巾盒上方抽纸曲面、鼠标超椭圆外形与滚轮均正确显示；相机为 view1 solvePnP 给出的 4:3 视角（桌面居中、+Z 前方）；area/point 灯光正常照亮（无崩溃/无异常黑影）。
 - 实测发现两点（演示/验收时注意）：
   1. **中文路径兼容问题**：直接选择 `...\02_导出场景与过程图\main_desk` 时，预编译版报 `failed: folder does not exist or path is a file` 并清空场景。原因是 `pfd::select_folder` 返回 UTF-8 字符串，而 `Scene::load` 直接用 `fs::path(directory)` 在 MSVC 下按本地 ANSI 代码页解释；**演示时把导出文件夹复制到纯英文路径打开**（如本测试的 `dandelion_run\scenes\...`），或在 A 的构建分支将路径改为 `std::filesystem::u8path(directory)` 即可。
   2. **原始预编译版不解析 `map_Kd`**：视口里物体呈现 MTL 的 `Kd` 纯色（桌面棕色、书红色、纸巾盒白色、杯子浅色），未显示实拍/图集贴图；这是 A 的贴图/软光栅扩展负责的部分，UV/`map_Kd` 已在 OBJ/MTL/PNG 中给出，需在 A 扩展后的 Dandelion 构建里做最终纹理验收。
@@ -304,10 +315,10 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 ```powershell
 $env:PYTHONPATH = 'D:\Documents\ComputerGraphics\TabletopHW\tools'
 & 'D:\PythonSource\py312\python.exe' -m tabletop_pipeline.tests.test_math
-# Ran 9 tests ... OK
+# Ran 10 tests ... OK
 ```
 
-覆盖：yaw/四元数/ZYX 欧拉分解一致性、OBB-SAT、单应性与 rectified 像素往返、2D 框+yaw 反解尺寸、布局（堆叠/碰撞推开/边界夹取）、solvePnP 重投影与留出验证点、外部带贴图 OBJ 归一化、两套 demo 导出目录校验。合成场景可重生成：
+覆盖：yaw/四元数/ZYX 欧拉分解一致性、OBB-SAT、单应性与 rectified 像素往返、2D 框+yaw 反解尺寸、布局（堆叠/碰撞推开/边界夹取）、solvePnP 重投影与留出验证点、外部带贴图 OBJ 归一化、**UV 保真减面（面数 5120→1200，表面最大偏差 < 0.2，解析球面 UV 平均误差 < 0.02）**、两套 demo 导出目录校验。合成场景可重生成：
 
 ```powershell
 & 'D:\PythonSource\py312\python.exe' tools\tabletop_pipeline\tests\make_synth_scene.py --out D:\Documents\ComputerGraphics\TabletopHW\demo
@@ -321,9 +332,9 @@ $env:PYTHONPATH = 'D:\Documents\ComputerGraphics\TabletopHW\tools'
 
 1. **透视视差（实拍最大误差源）**：本管线假设桌面物体与桌面共面，将俯拍/高角照片的 2D 框经单应映射到 y=0 平面。高物体顶部投影偏移，直接框全物体会使 footprint 偏大。**缓解**：补标框只框底面接触区域；或给 `size_cm`/`fallback_footprint_cm` 用卷尺/A4 标定值；相机尽量高（接近正俯拍），或对高物体单独测量高度写入 `height_cm`。
 2. **镜头畸变未建模**：假设手机照片已直线化或畸变很小；若重投影角点误差 > 5 px 或验证点误差大，先用手机广角矫正/裁掉畸变边缘重拍，或调整四角点（四角应点在桌面顶面直角处，不是桌沿厚度下沿）。
-3. **YOLO COCO 类别有限**：纸巾盒、显示器（可能漏检/误检 remote/book 等）需依赖 `annotate.py` 补标；COCO 检出的 `vase` 可映射到花瓶/水杯类圆柱（spec label 用 `vase` 或在 `match_labels` 加 `vase`）。YOLO 的输出只作为初始候选，最终以补标为准。
+3. **YOLO COCO 类别有限**：纸巾盒、显示器、盆栽等非标准类难以全部命中；已通过默认 `--imgsz 1280` 显著改善大俯拍图召回（真实测试图自动命中 `tv→monitor` 0.84 与 `keyboard` 0.65），但仍需结合 `annotate.py` 补标（模型仍可能把键盘标为 remote 等）；COCO 检出的 `vase` 可映射到花瓶/水杯类圆柱（spec label 用 `vase` 或在 `match_labels` 加 `vase`）。YOLO 只作为初始候选，最终以补标为准。
 4. **45° 附近 bbox+yaw 反解病态**：`|det|≤0.15` 时不反解，退回 bbox 尺寸，建议用 `size_cm` 覆盖或换分割 mask。
-5. **带贴图外部资产超面数**：为避免减面破坏 UV 默认不强行减面，只给 warning；若软光栅帧率不足，请在 Tripo/混元导出低/中面数版本，或设 `allow_texture_drop_on_decimate: true` 接受丢 UV。外部资产生成时必须为三角/多边形带 UV 的 OBJ，MTL 引用 PNG。
+5. **外部资产减面与 UV**：带贴图资产超过 `max_faces` 时已默认做 UV 保真减面（最近表面点 + 重心坐标重投影，保留 `vt` 与 `map_Kd`），不会因减面丢贴图；若资产拓扑质量很差导致最近点查询慢/异常，可设 `allow_texture_drop_on_decimate: true` 退回普通减面，或让 Tripo/混元导出低/中面数版本。外部资产必须为带 UV 与 MTL/PNG 的 OBJ/GLB。
 6. **单目尺度依赖实测**：只有桌面长宽或 A4 纸（21.0×29.7 cm）至少一个已知尺寸，其余由单应性/像素比例推算；scale_reference 请如实写进 spec 供报告引用。
 7. **Dandelion 原始预编译版实测通过，但尚未在 A 的贴图/阴影扩展构建里验收**：`dandelion-2.0.0-windows-x64\dandelion.exe` 已实测两套场景 8/8 组导入、无 error/warn、布局与相机正确（详见第 8 节）；该原始版不解析 `map_Kd`（显示 Kd 纯色）且对中文路径 `fs::path` 处理有误，需按第 8 节方式复制到英文路径查看，并在 A 组装完成后用其构建再次验收纹理/阴影；若 A 的 MTL 解析对 `Kd`/`Ks`/`map_Kd` 有额外约定（如 gamma 或贴图与 Kd 相乘），在 `export_scene.write_mtl` 处对齐即可。
 8. **交互 GUI 未在无桌面环境验证**：`annotate corners/box/quad` 基于 OpenCV highgui，需本机桌面会话运行；无 GUI 时全部可用 `set-corners/add-box/set-quad` 非交互命令（已在真实照片测试场景跑通）。

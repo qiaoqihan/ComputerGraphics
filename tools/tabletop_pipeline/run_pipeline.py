@@ -23,6 +23,7 @@ from .export_scene import export_scene_dir
 from .homography import rectify_top_image
 from .io_utils import ensure_dir, imwrite_unicode, imread_unicode, load_json, load_json_if_exists, save_json
 from .layout import solve_layout
+from .preview import render_scene_preview
 from .textures import resize_max
 from .validate import validate_scene_dir
 from .visualize import (
@@ -30,6 +31,7 @@ from .visualize import (
     draw_detections,
     draw_eval_points,
     draw_layout_topview,
+    draw_textures_preview,
 )
 from .workspace import (
     annotations_path,
@@ -112,8 +114,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         if mp is None:
             print(f"[prepare] 警告：找不到本地 YOLO 权重（{models_dir}），跳过自动检测；可用 --no-yolo 或补标。")
         else:
-            print(f"[prepare] 运行 YOLO: {mp.name} (conf={args.conf}) ...")
-            detections = detect_objects(top_path, mp, conf=args.conf, iou=0.5, device=args.device)
+            print(f"[prepare] 运行 YOLO: {mp.name} (conf={args.conf}, imgsz={getattr(args, 'imgsz', 1280)}) ...")
+            detections = detect_objects(top_path, mp, conf=args.conf, iou=0.5, device=args.device,
+                                        imgsz=getattr(args, "imgsz", 1280))
     save_json(wdir / "detections.json", detections)
 
     # 过程可视化
@@ -213,6 +216,10 @@ def cmd_build(args: argparse.Namespace) -> int:
                             corners_clicked_px=ann.get("view1_corners"), show_layout=True)
         if camera_pose.get("eval_points"):
             draw_eval_points(view1_path, camera_pose, pdir / "06_eval_points.jpg")
+    tex_items = [(o.get("id", ""), out_scene / o["texture"])
+                 for o in build_report.get("objects", []) if o.get("texture")]
+    draw_textures_preview(tex_items, pdir / "07_textures_preview.png")
+    render_scene_preview(out_scene, pdir / "08_textured_preview.png")
 
     # ---------------- 校验 ----------------
     validation = None
@@ -299,6 +306,7 @@ def cmd_all(args: argparse.Namespace) -> int:
     args.model = getattr(args, "model", None)
     args.models_dir = getattr(args, "models_dir", None)
     args.conf = getattr(args, "conf", 0.25)
+    args.imgsz = getattr(args, "imgsz", 1280)
     args.device = getattr(args, "device", None)
     args.spec = getattr(args, "spec", None)
     rc = cmd_prepare(args)
@@ -355,6 +363,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_prepare_args(p):
         p.add_argument("--px-per-cm", type=float, default=8.0, help="俯视校正分辨率（像素/cm），默认 8")
         p.add_argument("--conf", type=float, default=0.25, help="YOLO 置信度阈值")
+        p.add_argument("--imgsz", type=int, default=1280,
+                       help="YOLO 推理分辨率（默认 1280；大图缩到 640 易漏检小目标/显示器/键盘）")
         p.add_argument("--model", default=None, help="YOLO 权重路径（默认 models/yolov8n-seg.pt，其次 yolov8n.pt）")
         p.add_argument("--models-dir", default=None, help="权重目录（默认 <root>/models）")
         p.add_argument("--det-only", action="store_true", help="只用检测权重（不用 seg）")
