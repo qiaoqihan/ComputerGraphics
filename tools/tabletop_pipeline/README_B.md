@@ -315,6 +315,7 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 - 日志输出 `scene loaded, 8/8 group(s) imported`，**无任何 error/warn**；导入面数与导出报告一致（desk 92、laptop 136、book1 44、book2 44、phone 44、tissue_box 376、mug 192、mouse 1032；鼠标 BVH 2063 boxes）。
 - 视口截图确认：8 个物体全部可见，位置/朝向/堆叠（两本书叠放）、尺寸比例与 `03_layout_topview.png` 一致；纸巾盒上方抽纸曲面、鼠标超椭圆外形与滚轮均正确显示；相机为 view1 solvePnP 给出的 4:3 视角（桌面居中、+Z 前方）；area/point 灯光正常照亮（无崩溃/无异常黑影）。
+- 第三轮优化后复测新形状场景 `dandelion_run\scenes\real_desk`（8 物体 + 桌面，5150 面）：日志 `scene loaded, 9/9 group(s) imported`，无 error/warn；视口确认旋转体花瓶（收颈翻口/内腔）、15 片叶盆栽、3D 键帽键盘、倾斜屏显示器与月牙香蕉均正常显示。
 - 实测发现两点（演示/验收时注意）：
   1. **中文路径兼容问题**：直接选择 `...\02_导出场景与过程图\main_desk` 时，预编译版报 `failed: folder does not exist or path is a file` 并清空场景。原因是 `pfd::select_folder` 返回 UTF-8 字符串，而 `Scene::load` 直接用 `fs::path(directory)` 在 MSVC 下按本地 ANSI 代码页解释；**演示时把导出文件夹复制到纯英文路径打开**（如本测试的 `dandelion_run\scenes\...`），或在 A 的构建分支将路径改为 `std::filesystem::u8path(directory)` 即可。
   2. **原始预编译版不解析 `map_Kd`**：视口里物体呈现 MTL 的 `Kd` 纯色（桌面棕色、书红色、纸巾盒白色、杯子浅色），未显示实拍/图集贴图；这是 A 的贴图/软光栅扩展负责的部分，UV/`map_Kd` 已在 OBJ/MTL/PNG 中给出，需在 A 扩展后的 Dandelion 构建里做最终纹理验收。
