@@ -190,12 +190,12 @@ def _project_pixels(mesh: RenderMesh, cx: float, cz: float, yaw_deg: float,
 
 def render_mask_top(mesh: RenderMesh, cx: float, cz: float, yaw_deg: float,
                     width: float, obs: RenderObservation) -> np.ndarray:
-    """快速轮廓渲染：把全部三角面投影后取并集。"""
+    """快速轮廓渲染：把全部三角面投影后取并集（4-bit 定点亚像素填充）。"""
     px, _ = _project_pixels(mesh, cx, cz, yaw_deg, width, obs)
     out = np.zeros((obs.h, obs.w), dtype=np.uint8)
-    pts = np.round(px).astype(np.int32)
     for tri in mesh.faces:
-        cv2.fillPoly(out, [pts[tri]], 255)
+        pts = np.round(px[tri] * 16.0).astype(np.int32)
+        cv2.fillPoly(out, [pts], 255, shift=4)
     return out
 
 

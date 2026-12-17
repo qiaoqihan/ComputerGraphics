@@ -799,6 +799,80 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertTrue(info2["thin_object"])
         self.assertAlmostEqual(float(info2["extents_after"][1]), 1.0, delta=1e-3)
 
+    def test_soft_silhouette_fit_subpixel(self):
+        """超采样软 IoU + Nelder-Mead 连续精修：恢复带小数的亚像素位姿与尺寸。"""
+        from tabletop_pipeline.geometry import OrientedFootprint
+        from tabletop_pipeline.homography import oriented_rect_from_world_points
+        from tabletop_pipeline.procedural import build_object
+        from tabletop_pipeline.silhouette_fit import (
+            _world_polygon,
+            mesh_silhouette_contours,
+            refine_mask_footprint,
+        )
+
+        mesh = build_object("banana", {"width": 19.0, "depth": 12.0, "height": 4.0,
+                                       "banana_count": 2})["mesh"]
+        contours = mesh_silhouette_contours(mesh, res=160)
+        self.assertGreaterEqual(len(contours), 1)
+        self.assertGreaterEqual(sum(len(c) for c in contours), 30)
+        true_yaw, w, d, cx, cz = 38.37, 19.2, 11.8, 10.13, -4.87
+        world_polys = [_world_polygon(lc * np.array([w, d]), cx, cz, true_yaw)
+                       for lc in contours]
+        target = max(world_polys, key=len)
+        rcx, rcz, rw, rd, ryaw = oriented_rect_from_world_points(target)
+        fp = OrientedFootprint(rcx, rcz, rw, rd, ryaw, source="mask")
+        res = refine_mask_footprint(fp, target, "banana", mesh_contours=contours)
+        self.assertIsNotNone(res)
+        m = res.metrics
+        self.assertEqual(m["optimizer"], "coarse_cd+nelder_mead")
+        self.assertTrue(m["applied"])
+        self.assertGreater(m["iou_after"], 0.95)
+        self.assertLessEqual(abs(m["yaw_after"] - true_yaw), 0.8)
+        self.assertLessEqual(abs(m["center_after"][0] - cx), 0.3)
+        self.assertLessEqual(abs(m["center_after"][1] - cz), 0.3)
+        self.assertLessEqual(abs(m["width_after"] - w), 0.4)
+        self.assertLessEqual(abs(m["depth_after"] - d), 0.4)
+
+    def test_preview_blinn_phong_material(self):
+        """预览器读取 MTL 的 Ks/Ns 与贴图并完成 Blinn-Phong 着色渲染。"""
+        import cv2
+        from tabletop_pipeline.io_utils import imwrite_unicode
+        from tabletop_pipeline.preview import _load_material, render_scene_preview
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            tex = np.zeros((8, 8, 3), dtype=np.uint8)
+            tex[:, :] = (30, 120, 230)  # BGR 橙色
+            imwrite_unicode(td / "quad_tex.png", tex)
+            (td / "quad.mtl").write_text(
+                "newmtl quad_mat\nKd 0.80 0.40 0.20\nKs 0.60 0.60 0.60\nNs 72\n"
+                "map_Kd quad_tex.png\n", encoding="utf-8")
+            (td / "quad.obj").write_text(
+                "mtllib quad.mtl\no quad\nv -10 -8 0\nv 10 -8 0\nv 10 8 0\nv -10 8 0\n"
+                "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl quad_mat\n"
+                "f 1/1 2/2 3/3\nf 1/1 3/3 4/4\n", encoding="utf-8")
+            meta = {
+                "main_camera": {"position": [0, 0, 30], "target": [0, 0, 0],
+                                "fov_y_degrees": 50.0},
+                "groups": [{"filename": "quad.obj", "metadata": {"objects_info": {
+                    "quad": {"center": [0, 0, 0], "rotation": [0, 0, 0, 1],
+                             "scaling": [1, 1, 1]}}}}],
+            }
+            (td / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+            kd, map_kd, ks, ns = _load_material(td, td / "quad.obj")
+            self.assertIsNotNone(map_kd)
+            self.assertAlmostEqual(float(kd[0]), 0.80, delta=1e-6)
+            self.assertAlmostEqual(float(ks[0]), 0.60, delta=1e-6)
+            self.assertAlmostEqual(float(ns), 72.0, delta=1e-6)
+            out = td / "preview.png"
+            self.assertTrue(render_scene_preview(td, out, width=64, height=48, supersample=1))
+            self.assertTrue(out.exists())
+            img = cv2.imread(str(out))
+            self.assertEqual(img.shape[:2], (48, 64))
+            # 中间像素应被橙色方块覆盖，背景为 242 灰
+            self.assertLess(float(img[24, 32].mean()), 235.0)
+            self.assertGreater(float(img[24, 32, 2]), float(img[24, 32, 0]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

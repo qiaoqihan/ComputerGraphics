@@ -1,13 +1,15 @@
-"""轻量软件光栅预览（带贴图 + 深度缓冲 + Lambert 着色）。
+"""轻量软件光栅预览（带贴图 + 深度缓冲 + Blinn-Phong 着色）。
 
 用途：Dandelion 预编译版不解析 MTL 的 map_Kd，无法直观检查 B 部分导出的贴图效果；
 本模块直接读取场景目录的 metadata.json + OBJ/MTL/PNG，从场景相机渲染一张
 带贴图预览图（08_textured_preview.png），同时可用于核对 UV 朝向与模型外观。
 
-为提升物体边界/轮廓的观感，预览器采用：
+为提升物体边界/轮廓与材质的观感，预览器采用：
 - SSAA 超采样抗锯齿（默认 2×2 渲染后用 INTER_AREA 下采样）；
 - 共享顶点法线插值的平滑着色（硬边重复顶点仍保持锐利棱线）；
-- 透视校正的双线性纹理采样。
+- 透视校正的双线性纹理采样；
+- 读取 MTL 的 Ks/Ns 做 Blinn-Phong 高光（主光 + 辅光 + 环境项），使陶瓷、塑料、
+  金属等不同材质的预览更接近 Dandelion 的 Phong 渲染效果。
 """
 from __future__ import annotations
 
@@ -55,8 +57,12 @@ def _load_obj_uv(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nda
             np.asarray(F, np.int64).reshape(-1, 3), np.asarray(FUV, np.int64).reshape(-1, 3))
 
 
-def _load_material(scene_dir: Path, obj_path: Path) -> tuple[np.ndarray, np.ndarray | None]:
+def _load_material(scene_dir: Path, obj_path: Path) -> tuple[np.ndarray, np.ndarray | None,
+                                                              np.ndarray, float]:
+    """读取 MTL：返回 (Kd, map_Kd 图像或 None, Ks, Ns 高光指数)。"""
     kd = np.array([0.7, 0.7, 0.7], dtype=np.float64)
+    ks = np.array([0.12, 0.12, 0.12], dtype=np.float64)
+    ns = 24.0
     map_kd = None
     mtl_file = None
     for line in obj_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -65,21 +71,25 @@ def _load_material(scene_dir: Path, obj_path: Path) -> tuple[np.ndarray, np.ndar
             mtl_file = s.split(None, 1)[1].strip()
             break
     if not mtl_file:
-        return kd, map_kd
+        return kd, map_kd, ks, ns
     mtl_path = scene_dir / mtl_file
     if not mtl_path.exists():
-        return kd, map_kd
+        return kd, map_kd, ks, ns
     for line in mtl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
         parts = line.split()
         if not parts:
             continue
         if parts[0] == "Kd" and len(parts) >= 4:
             kd = np.array([float(v) for v in parts[1:4]], dtype=np.float64)
+        elif parts[0] == "Ks" and len(parts) >= 4:
+            ks = np.array([float(v) for v in parts[1:4]], dtype=np.float64)
+        elif parts[0] == "Ns" and len(parts) >= 2:
+            ns = max(1.0, float(parts[1]))
         elif parts[0] == "map_Kd" and len(parts) >= 2:
             tp = scene_dir / parts[-1]
             if tp.exists():
                 map_kd = imread_unicode(tp)
-    return kd, map_kd
+    return kd, map_kd, ks, ns
 
 
 def _vertex_normals(Vw: np.ndarray, F: np.ndarray) -> np.ndarray:
@@ -132,6 +142,8 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
     fx = fy
     light_dir = np.array([0.35, 1.0, 0.55], dtype=np.float64)
     light_dir /= np.linalg.norm(light_dir)
+    fill_dir = np.array([-0.55, 0.65, -0.35], dtype=np.float64)
+    fill_dir /= np.linalg.norm(fill_dir)
 
     color_buf = np.full((Hr, Wr, 3), 242, dtype=np.uint8)
     zbuf = np.full((Hr, Wr), -np.inf, dtype=np.float64)
@@ -144,7 +156,7 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
         V, UV, F, FUV = _load_obj_uv(obj_path)
         if len(V) == 0 or len(F) == 0:
             continue
-        kd, tex = _load_material(sd, obj_path)
+        kd, tex, ks, ns = _load_material(sd, obj_path)
         th, tw = (tex.shape[:2] if tex is not None else (0, 0))
         objects_info = (g.get("metadata") or {}).get("objects_info") or {}
         for oinfo in objects_info.values():
@@ -202,14 +214,27 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                 nvec = w0s[:, None] * n0 + w1s[:, None] * n1 + w2s[:, None] * n2
                 nlen = np.linalg.norm(nvec, axis=1, keepdims=True)
                 nvec = nvec / np.where(nlen < 1e-12, 1.0, nlen)
+                # 透视校正插值世界坐标 -> 视线方向，用于 Blinn-Phong 高光
+                iz_m = iz[m2]
+                w0m = w0s / zt[0]
+                w1m = w1s / zt[1]
+                w2m = w2s / zt[2]
+                wpos = (w0m[:, None] * Vw[tri[0]] + w1m[:, None] * Vw[tri[1]] +
+                        w2m[:, None] * Vw[tri[2]]) / iz_m[:, None]
+                vdir = pos[None, :] - wpos
+                vlen = np.linalg.norm(vdir, axis=1, keepdims=True)
+                vdir = vdir / np.where(vlen < 1e-12, 1.0, vlen)
                 ndl = np.clip(nvec @ light_dir, 0.0, 1.0)
-                shade = 0.38 + 0.62 * ndl
+                ndl_fill = np.clip(nvec @ fill_dir, 0.0, 1.0)
+                diffuse = 0.30 + 0.56 * ndl + 0.14 * ndl_fill
+                hvec = light_dir[None, :] + vdir
+                hlen = np.linalg.norm(hvec, axis=1, keepdims=True)
+                hvec = hvec / np.where(hlen < 1e-12, 1.0, hlen)
+                ndh = np.clip(np.sum(nvec * hvec, axis=1), 0.0, 1.0)
+                spec_strength = np.where(ndl > 0.02, 1.0, 0.0) * 0.85
+                spec = ks[None, :] * (ndh[:, None] ** ns) * spec_strength[:, None] * 255.0
                 if tex is not None and FUV[ti, 0] >= 0 and len(UV) > int(FUV[ti].max()):
                     fuv = UV[FUV[ti]]
-                    iz_m = iz[m2]
-                    w0m = w0s / zt[0]
-                    w1m = w1s / zt[1]
-                    w2m = w2s / zt[2]
                     u = (w0m * fuv[0, 0] + w1m * fuv[1, 0] + w2m * fuv[2, 0]) / iz_m
                     v = (w0m * fuv[0, 1] + w1m * fuv[1, 1] + w2m * fuv[2, 1]) / iz_m
                     # OBJ 写出时 v 已翻转为向上；图像采样需再翻回向下；双线性采样避免贴图像素锯齿
@@ -227,9 +252,10 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                     c11 = tex[iy1, ix1].astype(np.float32)
                     colors = (c00 * (1.0 - fxw) * (1.0 - fyw) + c10 * fxw * (1.0 - fyw) +
                               c01 * (1.0 - fxw) * fyw + c11 * fxw * fyw)
-                    colors = colors * shade[:, None]
+                    colors = colors * diffuse[:, None].astype(np.float32) + spec.astype(np.float32)
                 else:
-                    colors = (kd * 255.0).astype(np.float32)[None, :] * shade[:, None]
+                    base = (kd * 255.0).astype(np.float32)[None, :]
+                    colors = base * diffuse[:, None].astype(np.float32) + spec.astype(np.float32)
                 ys_idx, xs_idx = np.where(m2)
                 color_buf[y0 + ys_idx, x0 + xs_idx] = np.clip(colors, 0, 255).astype(np.uint8)
                 sub_z[m2] = depth[m2]

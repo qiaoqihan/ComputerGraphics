@@ -22,7 +22,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .geometry import OrientedFootprint, local_to_world_xz, norm_angle_90, wrap_angle_deg
+from .geometry import OrientedFootprint, norm_angle_90, wrap_angle_deg
 
 SUPPORTED_SHAPES = ("mouse", "ellipse", "ellipsoid")
 
@@ -54,11 +54,16 @@ def template_polygon(shape: str, width: float, depth: float) -> np.ndarray | Non
     return None
 
 
-def mesh_silhouette_contours(mesh: Any, res: int = 180, max_contours: int = 4) -> list[np.ndarray]:
+def mesh_silhouette_contours(mesh: Any, res: int = 180, max_contours: int = 4,
+                             supersample: int = 2) -> list[np.ndarray]:
     """把程序化/外部三角网格沿 +Y 正交投影并提取俯视轮廓（TabletopGen 渲染轮廓的解析替代）。
 
     返回局部归一化轮廓列表：坐标范围约 [-0.5, 0.5]，x 对应模板宽度，z 对应模板深度。
     实际摆放时乘 (width, depth) 即可得到世界坐标轮廓。支持多连通分支（如多根香蕉）。
+
+    精度改进：内部以 ``supersample`` 倍分辨率、4-bit 定点（fillPoly shift=4）亚像素
+    栅格化，再从高分辨率外轮廓提取并映射回归一化坐标，避免旧版整像素取整造成的
+    轮廓阶梯与多根香蕉相邻处 1px 缝隙。
     """
     V = np.asarray(mesh.verts if hasattr(mesh, "verts") else mesh.vertices, dtype=np.float64)
     F = np.asarray(mesh.faces, dtype=np.int64)
@@ -69,40 +74,53 @@ def mesh_silhouette_contours(mesh: Any, res: int = 180, max_contours: int = 4) -
     if xmax - xmin < 1e-6 or zmax - zmin < 1e-6:
         return []
     res = int(max(64, res))
-    px = np.stack([(V[:, 0] - xmin) / (xmax - xmin) * (res - 1),
-                   (V[:, 2] - zmin) / (zmax - zmin) * (res - 1)], axis=1)
-    canvas = np.zeros((res, res), dtype=np.uint8)
+    ss = int(max(1, min(4, supersample)))
+    S = res * ss
+    px = np.stack([(V[:, 0] - xmin) / (xmax - xmin) * (S - 1),
+                   (V[:, 2] - zmin) / (zmax - zmin) * (S - 1)], axis=1)
+    canvas = np.zeros((S, S), dtype=np.uint8)
     for tri in F:
-        pts = np.round(px[tri]).astype(np.int32)
-        cv2.fillPoly(canvas, [pts], 255)
+        pts = np.round(px[tri] * 16.0).astype(np.int32)
+        cv2.fillPoly(canvas, [pts], 255, shift=4)
     # 轻微闭运算填掉共享边栅格化产生的 1px 缝隙
     kernel = np.ones((3, 3), np.uint8)
     canvas = cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, kernel)
     cnts, _ = cv2.findContours(canvas, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_area = max(4.0, 0.006 * res * res)
+    min_area = max(4.0, 0.006 * S * S)
     kept = [c for c in cnts if cv2.contourArea(c) >= min_area]
     kept.sort(key=cv2.contourArea, reverse=True)
     out: list[np.ndarray] = []
-    eps = max(0.8, res / 150.0)
+    eps = max(0.6, S / 300.0)  # 高分辨率下更小的几何逼近容差 -> 更光滑轮廓
     for c in kept[:max_contours]:
         c2 = cv2.approxPolyDP(c.astype(np.float32).reshape(-1, 1, 2), eps, True).reshape(-1, 2)
         if len(c2) < 3:
             continue
-        lc = np.stack([c2[:, 0] / (res - 1) - 0.5, c2[:, 1] / (res - 1) - 0.5], axis=1)
+        lc = np.stack([c2[:, 0] / (S - 1) - 0.5, c2[:, 1] / (S - 1) - 0.5], axis=1)
         out.append(lc.astype(np.float64))
     return out
 
 
 def _world_polygon(local_poly: np.ndarray, cx: float, cz: float, yaw_deg: float) -> np.ndarray:
-    return np.asarray([local_to_world_xz(cx, cz, yaw_deg, float(x), float(z))
-                       for x, z in local_poly], dtype=np.float64)
+    """局部 (x,z) -> 世界 (X,Z) 的向量化刚体变换（避免逐点 Python 循环）。"""
+    lp = np.asarray(local_poly, dtype=np.float64).reshape(-1, 2)
+    th = math.radians(float(yaw_deg))
+    c, s = math.cos(th), math.sin(th)
+    lx, lz = lp[:, 0], lp[:, 1]
+    return np.stack([cx + lx * c + lz * s, cz - lx * s + lz * c], axis=1)
 
 
 class _RasterGrid:
-    """把桌面世界平面 (X,Z) 栅格化为一个用于 IoU / 边缘距离评估的局部网格。"""
+    """把桌面世界平面 (X,Z) 栅格化为一个用于 IoU / 边缘距离评估的局部网格。
+
+    采用 2× 超采样覆盖率（soft coverage）代替硬二值填充：对候选轮廓在高分辨率
+    画布上以 4-bit 定点亚像素栅格化，再 INTER_AREA 下采样为 0~1 覆盖率，并用
+    **软 IoU**（Σmin / Σmax）评分；边缘距离在距离场上做双线性采样。这样损失函数
+    随亚像素位姿连续变化，避免整像素边界量化导致的最优解锯齿/平台。
+    """
 
     def __init__(self, target_world: np.ndarray, margin_scale: float = 0.35,
-                 min_margin_cm: float = 3.0, max_dim: int = 360, max_px_per_cm: float = 4.0):
+                 min_margin_cm: float = 3.0, max_dim: int = 360, max_px_per_cm: float = 4.0,
+                 supersample: int = 2):
         p = np.asarray(target_world, dtype=np.float64).reshape(-1, 2)
         self.min_x = float(p[:, 0].min())
         self.max_x = float(p[:, 0].max())
@@ -117,7 +135,9 @@ class _RasterGrid:
         self.px_per_cm = float(np.clip(max_dim / max(ex, ez, 1.0), 1.5, max_px_per_cm))
         self.w = int(math.ceil(ex * self.px_per_cm)) + 1
         self.h = int(math.ceil(ez * self.px_per_cm)) + 1
-        self.target = self._fill([p])
+        self.ss = int(max(1, min(4, supersample)))
+        self.target_soft = self._soft_fill([p])
+        self.target = (self.target_soft >= 0.5).astype(np.uint8) * 255
         edges = cv2.Canny(self.target, 50, 150)
         if int((edges > 0).sum()) < 16:
             edges = cv2.morphologyEx(self.target, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
@@ -130,6 +150,20 @@ class _RasterGrid:
                         (q[:, 1] - self.oz) * self.px_per_cm], axis=1)
         return np.round(out).astype(np.int32) if as_int else out
 
+    def _soft_fill(self, polys: list[np.ndarray]) -> np.ndarray:
+        """亚像素栅格化 + 超采样下采样，返回 [0,1] float32 覆盖率图。"""
+        ss = self.ss
+        hi = np.zeros((self.h * ss, self.w * ss), dtype=np.uint8)
+        for poly in polys:
+            pts = self.to_px(poly, as_int=False) * ss
+            if len(pts) >= 3:
+                pts16 = np.round(pts * 16.0).astype(np.int32)
+                cv2.fillPoly(hi, [pts16], 255, shift=4)
+        if ss == 1:
+            return hi.astype(np.float32) / 255.0
+        soft = cv2.resize(hi, (self.w, self.h), interpolation=cv2.INTER_AREA)
+        return soft.astype(np.float32) / 255.0
+
     def _fill(self, polys: list[np.ndarray]) -> np.ndarray:
         canvas = np.zeros((self.h, self.w), dtype=np.uint8)
         for poly in polys:
@@ -140,25 +174,35 @@ class _RasterGrid:
 
     def score_world_polygons(self, world_polys: list[np.ndarray],
                              edge_weight: float) -> tuple[float, float, float]:
-        """对单个或多个连通分量的世界轮廓计算 IoU 与边界 Chamfer 综合分。"""
+        """对单个或多个连通分量的世界轮廓计算软 IoU 与边界 Chamfer 综合分。"""
         polys = [np.asarray(p, dtype=np.float64).reshape(-1, 2) for p in world_polys]
         polys = [p for p in polys if len(p) >= 3]
         if not polys:
             return -1.0, 0.0, 1e6
-        cand = self._fill(polys)
-        inter = cv2.countNonZero(cv2.bitwise_and(self.target, cand))
-        union = cv2.countNonZero(cv2.bitwise_or(self.target, cand))
-        iou = float(inter) / float(union) if union > 0 else 0.0
-        # 取模板轮廓顶点与相邻边中点，在目标边界距离场上采样；距离越小越贴合
+        cand = self._soft_fill(polys)
+        inter = float(np.minimum(self.target_soft, cand).sum())
+        union = float(np.maximum(self.target_soft, cand).sum())
+        iou = inter / union if union > 1e-6 else 0.0
+        # 模板轮廓顶点与相邻边中点，在目标边界距离场上做双线性采样；距离越小越贴合
         samples_list = []
         for p in polys:
             pts = self.to_px(p, as_int=False)
             mids = 0.5 * (pts + np.roll(pts, -1, axis=0))
             samples_list.append(np.vstack([pts, mids]))
         samples = np.vstack(samples_list)
-        xi = np.clip(np.round(samples[:, 0]).astype(np.int32), 0, self.w - 1)
-        yi = np.clip(np.round(samples[:, 1]).astype(np.int32), 0, self.h - 1)
-        edge_cm = float(self.edge_dt[yi, xi].mean()) / max(self.px_per_cm, 1e-6)
+        sx = np.clip(samples[:, 0], 0.0, self.w - 1.001)
+        sy = np.clip(samples[:, 1], 0.0, self.h - 1.001)
+        ix0 = np.floor(sx).astype(np.int32)
+        iy0 = np.floor(sy).astype(np.int32)
+        ix1 = np.minimum(ix0 + 1, self.w - 1)
+        iy1 = np.minimum(iy0 + 1, self.h - 1)
+        fx = sx - ix0
+        fy = sy - iy0
+        dt = (self.edge_dt[iy0, ix0] * (1.0 - fx) * (1.0 - fy) +
+              self.edge_dt[iy0, ix1] * fx * (1.0 - fy) +
+              self.edge_dt[iy1, ix0] * (1.0 - fx) * fy +
+              self.edge_dt[iy1, ix1] * fx * fy)
+        edge_cm = float(dt.mean()) / max(self.px_per_cm, 1e-6)
         return iou - float(edge_weight) * edge_cm, iou, edge_cm
 
     def score_world_polygon(self, world_poly: np.ndarray, edge_weight: float) -> tuple[float, float, float]:
@@ -291,6 +335,42 @@ def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | lis
             for dx, dz in ((-shift_step, 0.0), (shift_step, 0.0), (0.0, -shift_step), (0.0, shift_step)):
                 consider(evaluate(cur["cx"] + dx, cur["cz"] + dz, cur["w"], cur["d"], cur["yaw"]))
 
+    # 5) 连续位姿精修：Nelder-Mead 单纯形法在软 IoU 曲面上联合优化 5 个自由度
+    #    （中心 cx/cz、宽深 w/d、yaw）。坐标下降每步只动一个变量且步长离散，
+    #    在最优解附近容易停在斜向山谷；单纯形法允许沿斜方向同时调整，可得到
+    #    亚像素/亚角度级的连续最优位姿。越界参数加惩罚而不是静默截断，避免优化器
+    #    停在边界平台。
+    try:
+        from scipy.optimize import minimize
+        penalty_w = 50.0
+
+        def objective(x: np.ndarray) -> float:
+            cx, cz, w, d, yaw = (float(v) for v in x)
+            ccx, ccz, cw, cd, _ = clamp_params(cx, cz, w, d, yaw)
+            bound_pen = (abs(cx - ccx) + abs(cz - ccz) + abs(w - cw) + abs(d - cd))
+            if bound_pen > 1e-9:
+                return 1e6 + penalty_w * bound_pen
+            return -evaluate(cx, cz, w, d, yaw)["score"]
+
+        x0 = np.array([best["cx"], best["cz"], best["w"], best["d"], best["yaw"]], dtype=np.float64)
+        simplex = np.vstack([
+            x0,
+            x0 + np.array([0.12, 0.0, 0.0, 0.0, 0.0]),
+            x0 + np.array([0.0, 0.12, 0.0, 0.0, 0.0]),
+            x0 + np.array([0.0, 0.0, 0.20, 0.0, 0.0]),
+            x0 + np.array([0.0, 0.0, 0.0, 0.20, 0.0]),
+            x0 + np.array([0.0, 0.0, 0.0, 0.0, 1.20]),
+        ])
+        opt = minimize(objective, x0, method="Nelder-Mead",
+                       options={"initial_simplex": simplex, "maxiter": 140,
+                                "xatol": 0.03, "fatol": 1e-4})
+        if np.all(np.isfinite(opt.x)):
+            consider(evaluate(float(opt.x[0]), float(opt.x[1]), float(opt.x[2]),
+                              float(opt.x[3]), float(opt.x[4])))
+        optimizer = "coarse_cd+nelder_mead"
+    except Exception:
+        optimizer = "coarse_cd"
+
     # 归一化：局部 X 必须为长边
     cx, cz, w, d, yaw = best["cx"], best["cz"], best["w"], best["d"], best["yaw"]
     if d > w:
@@ -304,6 +384,7 @@ def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | lis
     metrics = {
         "shape": shape,
         "template": "mesh" if use_mesh else "analytic",
+        "optimizer": optimizer,
         "applied": applied,
         "iou_before": round(float(base["iou"]), 4),
         "iou_after": round(float(best["iou"]), 4),
