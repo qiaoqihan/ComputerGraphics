@@ -138,13 +138,17 @@ def clamp_inside_table(cx: float, cz: float, width: float, depth: float, yaw_deg
     return cx + dx, cz + dz, dx, dz
 
 
-def rounded_rect_sdf(x: float, z: float, half_w: float, half_d: float, radius: float) -> float:
-    """点到圆角矩形（半宽 half_w、半深 half_d、圆角半径 radius）的有符号距离（外正内负）。"""
-    r = max(0.0, min(float(radius), float(half_w), float(half_d)))
-    qx = abs(float(x)) - (half_w - r)
-    qz = abs(float(z)) - (half_d - r)
-    outside = math.hypot(max(qx, 0.0), max(qz, 0.0))
-    inside = min(max(qx, qz), 0.0)
+def rounded_rect_sdf(x, z, half_w, half_d, radius):
+    """点到圆角矩形（半宽 half_w、半深 half_d、圆角半径 radius）的有符号距离（外正内负）。
+
+    同时支持标量与 NumPy 数组输入。
+    """
+    half_w, half_d = float(half_w), float(half_d)
+    r = max(0.0, min(float(radius), half_w, half_d))
+    qx = np.abs(x) - (half_w - r)
+    qz = np.abs(z) - (half_d - r)
+    outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qz, 0.0))
+    inside = np.minimum(np.maximum(qx, qz), 0.0)
     return outside + inside - r
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .geometry import OrientedFootprint, footprint_corners_world
+from .geometry import OrientedFootprint, footprint_corners_world, rounded_rect_sdf
 from .homography import (
     apply_homography,
     homography_image_to_table,
@@ -339,15 +339,25 @@ def _largest_clean_rectangle(clean: np.ndarray) -> tuple[int, int, int, int]:
 
 def _table_disk_mask(layout: dict | None, table_cm: list[float], H: int, Wp: int,
                      px_per_cm: float, inset_cm: float = 0.0) -> np.ndarray | None:
-    """圆形桌面在俯视校正图中的有效圆盘掩膜；矩形桌面返回 None。"""
-    if not layout or str(layout.get("table_shape", "rect")).lower() != "circle":
+    """圆形 / 圆角矩形桌面在俯视校正图中的有效桌面掩膜；直角矩形返回 None。"""
+    if not layout:
         return None
+    shape = str(layout.get("table_shape", "rect")).lower()
     W, D = float(table_cm[0]), float(table_cm[1])
-    r_px = max(0.0, min(W, D) / 2.0 - float(inset_cm)) * float(px_per_cm)
-    cx = W / 2.0 * float(px_per_cm)
-    cy = D / 2.0 * float(px_per_cm)
     yy, xx = np.ogrid[:H, :Wp]
-    return ((xx - cx) ** 2 + (yy - cy) ** 2) <= r_px ** 2
+    if shape == "circle":
+        r_px = max(0.0, min(W, D) / 2.0 - float(inset_cm)) * float(px_per_cm)
+        cx = W / 2.0 * float(px_per_cm)
+        cy = D / 2.0 * float(px_per_cm)
+        return ((xx - cx) ** 2 + (yy - cy) ** 2) <= r_px ** 2
+    radius = float(layout.get("table_corner_radius_cm", 0.0) or 0.0)
+    if radius <= 1e-6:
+        return None
+    x = xx / float(px_per_cm) - W / 2.0
+    z = yy / float(px_per_cm) - D / 2.0
+    inset = float(inset_cm)
+    sdf = rounded_rect_sdf(x, z, W / 2.0 - inset, D / 2.0 - inset, radius - inset)
+    return sdf <= 1e-6
 
 
 def build_tabletop_cleanup_mask(rect_bgr: np.ndarray, layout: dict | None,
@@ -671,9 +681,16 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
                                        H_img_to_world, table_cm, px_per_cm)
     disk_mask = _table_disk_mask(layout, table_cm, H, Wp, px_per_cm)
     disk_area = int(disk_mask.sum()) if disk_mask is not None else mask.size
+    raw_shape = str(layout.get("table_shape", "rect")).lower() if layout else "rect"
+    if raw_shape == "circle":
+        reported_shape = "circle"
+    elif disk_mask is not None:
+        reported_shape = "rounded_rect"
+    else:
+        reported_shape = "rect"
     info: dict = {
         "used": False,
-        "table_shape": "circle" if disk_mask is not None else "rect",
+        "table_shape": reported_shape,
         "mask_coverage": float((mask > 0).sum() / max(disk_area, 1)),
     }
     if disk_mask is not None:

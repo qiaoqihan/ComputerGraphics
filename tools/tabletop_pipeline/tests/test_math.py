@@ -1364,6 +1364,17 @@ class TestCircleTable(unittest.TestCase):
 
 
 class TestRobustGeometryImprovements(unittest.TestCase):
+    def test_rounded_rect_table_region_mask(self):
+        from tabletop_pipeline.textures import _table_disk_mask
+
+        layout = {"table_shape": "rect", "table_corner_radius_cm": 10.0}
+        mask = _table_disk_mask(layout, [120.0, 60.0, 3.0], 240, 480, 4.0)
+        self.assertIsNotNone(mask)
+        self.assertTrue(bool(mask[120, 240]))          # 桌面中心
+        self.assertTrue(bool(mask[120, 40]))           # 上边中点
+        self.assertFalse(bool(mask[0, 0]))             # 圆角外左上角
+        self.assertFalse(bool(mask[0, 479]))           # 圆角外右上角
+
     def test_rounded_rect_geometry_clamp_and_layout(self):
         from tabletop_pipeline.circle_table import resolve_table_geometry
         from tabletop_pipeline.geometry import (

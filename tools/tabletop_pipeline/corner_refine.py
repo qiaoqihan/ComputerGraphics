@@ -51,7 +51,7 @@ def _subpixel_peak(offsets: np.ndarray, values: np.ndarray, idx: int) -> tuple[f
     return float(offsets[idx]), max(v, 0.0)
 
 
-def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarray,
+def _fit_side_line(chans: list[tuple[np.ndarray, np.ndarray]], p0: np.ndarray, p1: np.ndarray,
                    band_px: float, rng: np.random.Generator) -> dict:
     """沿一条粗定桌边采样法向梯度并鲁棒拟合直线。
 
@@ -77,9 +77,12 @@ def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarra
     base_y = p0[1] + tangent[1] * us
     sx = base_x[:, None] + normal[0] * offsets[None, :]
     sy = base_y[:, None] + normal[1] * offsets[None, :]
-    # 沿法向的方向导数（取绝对值，边缘极性由明暗方向决定）
-    resp = np.abs(_bilinear_sample(gx, sx, sy) * normal[0]
-                  + _bilinear_sample(gy, sx, sy) * normal[1])
+    # 沿法向的方向导数（取多通道最大值；灰度 + Lab 亮度/色度，避免低饱和边缘被漏掉）
+    resp = np.zeros((n_samples, len(offsets)), dtype=np.float32)
+    for gx, gy in chans:
+        resp = np.maximum(resp,
+                          np.abs(_bilinear_sample(gx, sx, sy) * normal[0]
+                                 + _bilinear_sample(gy, sx, sy) * normal[1]))
 
     sample_u: list[float] = []
     sample_v: list[float] = []
@@ -87,7 +90,8 @@ def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarra
     for i in range(n_samples):
         vals = resp[i]
         peak = float(vals.max())
-        if peak < 1.0:
+        local_thr = max(0.8, 0.30 * float(np.quantile(vals, 0.95)))
+        if peak < local_thr:
             continue
         # 只考虑足够强的局部极大值；优先选择离粗边最近（|v| 最小）的强峰，
         # 避免吸附到桌板下沿/阴影等平行次边缘。
@@ -100,7 +104,8 @@ def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarra
             continue
         k = min(good, key=lambda kk: abs(float(offsets[kk])))
         v_sub, w_sub = _subpixel_peak(offsets, vals, k)
-        if abs(v_sub) > band_px + 0.5:
+        # 带边界附近的峰多为搜索带截断或旁边物体/阴影，不作为可靠桌边点
+        if abs(v_sub) > band_px + 0.5 or abs(v_sub) > 0.88 * band_px:
             continue
         sample_u.append(float(us[i]))
         sample_v.append(float(v_sub))
@@ -113,7 +118,7 @@ def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarra
     v = np.asarray(sample_v, dtype=np.float64)
     w = np.asarray(sample_w, dtype=np.float64)
     # 法向偏移过大的点（更可能是旁边物体/阴影）先降权，不直接丢掉以保留鲁棒性
-    tol = 1.25
+    tol = max(1.0, 0.015 * band_px)
     max_slope = 0.24  # 约 13.5°，允许圆角/被遮挡角导致的粗边偏转
     best_mask = None
     best_score = -1.0
@@ -163,7 +168,8 @@ def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarra
     res = np.abs(v - (a + b * u))
     rms = float(np.sqrt(np.mean(res[mask] ** 2))) if inliers else 1e9
     mid_off = a + b * (0.5 * length)
-    if inliers < max(10, int(0.32 * n)) or ratio < 0.32 or rms > 1.1:
+    rms_limit = max(1.2, 0.02 * band_px)
+    if inliers < max(10, int(0.32 * n)) or ratio < 0.32 or rms > rms_limit:
         return {"ok": False, "reason": f"weak_fit(inliers={inliers}/{n},rms={rms:.2f})",
                 "inlier_ratio": float(ratio), "rms_px": rms}
     if abs(b) > max_slope or abs(mid_off) > band_px + 0.5:
@@ -180,6 +186,8 @@ def _fit_side_line(gx: np.ndarray, gy: np.ndarray, p0: np.ndarray, p1: np.ndarra
         "offset_mid_px": float(mid_off),
         "offset_span_px": float((a + b * length) - a),
         "slope": float(b),
+        "tangent": tangent,
+        "length": length,
         "angle_change_deg": float(math.degrees(math.atan(b))),
         "inliers": inliers,
         "samples": n,
@@ -246,9 +254,18 @@ def refine_quad_corners_from_edges(image_bgr: np.ndarray, corners_px, *,
         result["note"] = "empty_image"
         return result
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
-    gray = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 2.0)
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8.0
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    chans: list[tuple[np.ndarray, np.ndarray]] = []
+    source_channels = [gray.astype(np.float32)]
+    if image_bgr.ndim == 3:
+        lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+        source_channels.extend([lab[:, :, 0].astype(np.float32),
+                                lab[:, :, 1].astype(np.float32),
+                                lab[:, :, 2].astype(np.float32)])
+    for ch in source_channels:
+        blur = cv2.GaussianBlur(ch, (0, 0), 2.0)
+        gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+        gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+        chans.append((gx, gy))
     h, w = gray.shape[:2]
     # 用对角线/边长组合作为尺度参考，限制最大角点位移
     extent = max(float(np.linalg.norm(src.max(axis=0) - src.min(axis=0))),
@@ -265,7 +282,7 @@ def refine_quad_corners_from_edges(image_bgr: np.ndarray, corners_px, *,
         p0, p1 = src[i], src[(i + 1) % 4]
         side_len = float(np.linalg.norm(p1 - p0))
         band = float(np.clip(band_ratio * side_len, 5.0, 0.075 * min(h, w)))
-        info = _fit_side_line(gx, gy, p0, p1, band, rng)
+        info = _fit_side_line(chans, p0, p1, band, rng)
         info["side_index"] = i
         info["band_px"] = band
         edge_infos.append(info)
@@ -281,6 +298,12 @@ def refine_quad_corners_from_edges(image_bgr: np.ndarray, corners_px, *,
         if pt is None:
             continue
         if not (-0.05 * w <= pt[0] <= 1.05 * w and -0.05 * h <= pt[1] <= 1.05 * h):
+            continue
+        # 交点必须落在两条边端点附近的延长线上：当前边 u≈0，前一条边 u≈L；
+        # 避免两条拟合线在很远的平行区域相交后把角点拽到旁边物体/阴影边缘。
+        cur_u = float(np.dot(pt - src[i], next_edge["tangent"]) / next_edge["length"])
+        prev_u = float(np.dot(pt - src[(i - 1) % 4], prev_edge["tangent"]) / prev_edge["length"])
+        if not (-0.35 <= cur_u <= 0.35 and 0.65 <= prev_u <= 1.35):
             continue
         shift = float(np.linalg.norm(pt - src[i]))
         if shift > max_shift:
