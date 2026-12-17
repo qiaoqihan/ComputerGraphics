@@ -13,7 +13,11 @@
   （Percentage-Closer Soft Shadows）：遮挡物搜索 -> 相似三角形估计半影宽度 ->
   16 点 Vogel 圆盘旋转 PCF，实现近处接触硬、远处渐软的接触硬化软阴影；
 - 相机空间 G-buffer 半球 SSAO（Screen-Space Ambient Occlusion）：在法线半球内
-  12 点余弦加权采样并与深度图比较，做小半径高斯模糊后给接触面和夹缝加深环境光遮蔽。
+  12 点余弦加权采样并与深度图比较，做小半径高斯模糊后给接触面和夹缝加深环境光遮蔽；
+- 切空间 Bump Mapping：由贴图亮度构造归一化高度场梯度，经三角形 UV 推导切/副切线
+  扰动着色法线，为木纹、书封、键盘等表面增加微观凹凸细节；
+- Schlick Fresnel + 解析棚拍环境反射：按 Ks/Ns 与掠射角为陶瓷、塑料、金属等
+  光滑表面叠加环境高光，改善轮廓边缘的高光层次。
 """
 from __future__ import annotations
 
@@ -105,6 +109,64 @@ def _vertex_normals(Vw: np.ndarray, F: np.ndarray) -> np.ndarray:
         np.add.at(N, F[:, k], fn)
     ln = np.linalg.norm(N, axis=1, keepdims=True)
     return N / np.where(ln < 1e-12, 1.0, ln)
+
+
+def _texture_bump_gradients(tex_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """由贴图亮度生成归一化高度场梯度 (dh/du, dh/dv)，供切空间 Bump Mapping 使用。
+
+    参考 Blinn 1978 高度场法线扰动与 Cornell CS5625 detail mapping 讲义：
+    将纹理亮度视为高度场，先做轻微高斯平滑抑制像素噪声，再用中心差分 Sobel
+    求纹理空间梯度；按 RMS 归一到单位典型幅值并限幅，避免文字/UI 硬边产生过强凹凸。
+    OBJ 的 v 轴向上而图像行号向下，因此 dh/dv 取行方向梯度的相反数。
+    """
+    gray = cv2.cvtColor(tex_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.0)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    gu = gx
+    gv = -gy
+    rms = float(np.sqrt(np.mean(gu * gu + gv * gv))) + 1e-6
+    inv = 1.0 / rms
+    return (np.clip(gu * inv, -2.0, 2.0).astype(np.float32),
+            np.clip(gv * inv, -2.0, 2.0).astype(np.float32))
+
+
+def _fresnel_environment_spec(n_shade: np.ndarray, vdir: np.ndarray,
+                              ks: np.ndarray, ns: float,
+                              shadow: np.ndarray | None = None,
+                              light_dir: np.ndarray | None = None,
+                              env_strength: float = 0.55) -> np.ndarray:
+    """Schlick Fresnel + 解析棚拍环境反射，返回 RGB [0,1] 的间接镜面辐射度。
+
+    参考 Schlick 1994 菲涅尔近似、Cornell CS4620 反射着色与 LearnOpenGL PBR
+    的间接镜面思路：MTL 的 Ks 作为正入射反射率 F0，随视角掠射按
+    F = F0 + (1-F0)(1 - N·V)^5 增大；反射方向采样上方冷白天光/下方暖色地面的
+    平滑环境梯度，并按 Ns 估计光泽度衰减。相比单一直接光 Blinn-Phong 高光，
+    这项环境高光能让陶瓷、玻璃、塑料和金属在轮廓处产生更自然的掠射反光。
+    """
+    n = np.asarray(n_shade, dtype=np.float64)
+    v = np.asarray(vdir, dtype=np.float64)
+    ndv = np.clip(np.sum(n * v, axis=1), 0.0, 1.0)
+    rvec = 2.0 * ndv[:, None] * n - v
+    rlen = np.linalg.norm(rvec, axis=1, keepdims=True)
+    rvec = rvec / np.where(rlen < 1e-12, 1.0, rlen)
+    # 摄影棚环境：上方冷白天光、下方暖色桌面反射，平滑过渡地平线
+    t = np.clip(0.5 + 0.5 * rvec[:, 1], 0.0, 1.0)
+    t = t * t * (3.0 - 2.0 * t)
+    sky = np.array([0.76, 0.82, 0.90], dtype=np.float64)
+    ground = np.array([0.32, 0.28, 0.24], dtype=np.float64)
+    env = ground[None, :] * (1.0 - t[:, None]) + sky[None, :] * t[:, None]
+    if light_dir is not None:
+        ld = np.asarray(light_dir, dtype=np.float64)
+        ld = ld / max(float(np.linalg.norm(ld)), 1e-9)
+        lobe = np.clip(rvec @ ld, 0.0, 1.0) ** 24
+        env = env + 0.55 * lobe[:, None] * np.array([1.0, 0.96, 0.90])[None, :]
+    k = np.clip(np.asarray(ks, dtype=np.float64).reshape(3), 0.0, 0.9)
+    fres = k[None, :] + (1.0 - k[None, :]) * ((1.0 - ndv)[:, None] ** 5)
+    gloss = float(np.clip((float(ns) - 2.0) / (float(ns) + 60.0), 0.0, 0.75))
+    vis = (0.6 + 0.4 * np.asarray(shadow, dtype=np.float64)
+           if shadow is not None else np.ones(len(n), dtype=np.float64))
+    return fres * env * (gloss * float(env_strength) * vis)[:, None]
 
 
 def _disk_samples(n: int) -> np.ndarray:
@@ -377,6 +439,7 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
     同时使用顶点法线插值的平滑着色与双线性纹理采样，避免曲面物体出现折面硬边；
     并用平行主光 Shadow Map + PCSS 生成接触硬化的面积光软阴影，最后用相机空间
     G-buffer 计算半球 SSAO 环境光遮蔽，让物体底部/夹缝接触感更真实。
+    着色阶段同时对贴图亮度做切空间 Bump Mapping，并叠加 Schlick Fresnel 环境反射。
     """
     sd = Path(scene_dir)
     meta_path = sd / "metadata.json"
@@ -424,6 +487,7 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
             continue
         kd, tex, ks, ns = _load_material(sd, obj_path)
         th, tw = (tex.shape[:2] if tex is not None else (0, 0))
+        bgrad = _texture_bump_gradients(tex) if tex is not None else None
         objects_info = (g.get("metadata") or {}).get("objects_info") or {}
         for oinfo in objects_info.values():
             R = _quat_to_mat(oinfo.get("rotation", [0, 0, 0, 1]))
@@ -434,6 +498,7 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
             scene_objects.append({
                 "Vw": Vw, "Nw": Nw, "UV": UV, "F": F, "FUV": FUV,
                 "kd": kd, "tex": tex, "ks": ks, "ns": ns, "th": th, "tw": tw,
+                "bgrad": bgrad,
             })
             world_tris.append(Vw[F])
 
@@ -452,6 +517,7 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
         FUV = obj["FUV"]
         kd = obj["kd"]
         tex = obj["tex"]
+        bgrad = obj.get("bgrad")
         ks = obj["ks"]
         ns = obj["ns"]
         th, tw = obj["th"], obj["tw"]
@@ -514,18 +580,12 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
             vdir = pos[None, :] - wpos
             vlen = np.linalg.norm(vdir, axis=1, keepdims=True)
             vdir = vdir / np.where(vlen < 1e-12, 1.0, vlen)
-            ndl = np.clip(nvec @ light_dir, 0.0, 1.0)
-            ndl_fill = np.clip(nvec @ fill_dir, 0.0, 1.0)
-            # 斜射表面使用稍大 bias（slope-scaled bias），避免掠射角自阴影 acne
-            bias_scale = 1.0 + 1.4 * np.clip(1.0 - ndl, 0.0, 1.0)
-            shadow = _shadow_visibility(wpos, shadow_ctx, bias_scale=bias_scale)
-            diffuse = 0.28 + 0.58 * ndl * shadow + 0.14 * ndl_fill
-            hvec = light_dir[None, :] + vdir
-            hlen = np.linalg.norm(hvec, axis=1, keepdims=True)
-            hvec = hvec / np.where(hlen < 1e-12, 1.0, hlen)
-            ndh = np.clip(np.sum(nvec * hvec, axis=1), 0.0, 1.0)
-            spec_strength = np.where(ndl > 0.02, 1.0, 0.0) * 0.85 * (0.2 + 0.8 * shadow)
-            spec = ks[None, :] * (ndh[:, None] ** ns) * spec_strength[:, None] * 255.0
+            # ---- 切空间 Bump Mapping（Blinn 高度场法线扰动）----
+            # 先采样贴图与归一化亮度梯度，再由三角形世界位置/UV 推导切线 T、副切线 B，
+            # 用 N' = normalize(N - strength * (dh/du * T + dh/dv * B)) 扰动着色法线。
+            n_shade = nvec
+            tex_ok = False
+            tex_color = None
             if tex is not None and FUV[ti, 0] >= 0 and len(UV) > int(FUV[ti].max()):
                 fuv = UV[FUV[ti]]
                 u = (w0m * fuv[0, 0] + w1m * fuv[1, 0] + w2m * fuv[2, 0]) / iz_m
@@ -543,14 +603,67 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                 c10 = tex[iy0, ix1].astype(np.float32)
                 c01 = tex[iy1, ix0].astype(np.float32)
                 c11 = tex[iy1, ix1].astype(np.float32)
-                colors = (c00 * (1.0 - fxw) * (1.0 - fyw) + c10 * fxw * (1.0 - fyw) +
-                          c01 * (1.0 - fxw) * fyw + c11 * fxw * fyw)
-                colors = (colors * diffuse[:, None].astype(np.float32) +
-                          np.clip(spec, 0, 255).astype(np.float32))
+                tex_color = (c00 * (1.0 - fxw) * (1.0 - fyw) + c10 * fxw * (1.0 - fyw) +
+                             c01 * (1.0 - fxw) * fyw + c11 * fxw * fyw)
+                tex_ok = True
+                if bgrad is not None:
+                    du1 = float(fuv[1, 0] - fuv[0, 0])
+                    dv1 = float(fuv[1, 1] - fuv[0, 1])
+                    du2 = float(fuv[2, 0] - fuv[0, 0])
+                    dv2 = float(fuv[2, 1] - fuv[0, 1])
+                    det = du1 * dv2 - du2 * dv1
+                    if abs(det) > 1e-12:
+                        e1 = Vw[tri[1]] - Vw[tri[0]]
+                        e2 = Vw[tri[2]] - Vw[tri[0]]
+                        Tw = (e1 * dv2 - e2 * dv1) / det
+                        Bw = (-e1 * du2 + e2 * du1) / det
+                        t_o = Tw[None, :] - np.sum(Tw[None, :] * nvec, axis=1, keepdims=True) * nvec
+                        tlen = np.linalg.norm(t_o, axis=1, keepdims=True)
+                        t_o = t_o / np.where(tlen < 1e-12, 1.0, tlen)
+                        b_o = Bw[None, :] - np.sum(Bw[None, :] * nvec, axis=1, keepdims=True) * nvec
+                        b_o = b_o - np.sum(b_o * t_o, axis=1, keepdims=True) * t_o
+                        blen = np.linalg.norm(b_o, axis=1, keepdims=True)
+                        b_o = b_o / np.where(blen < 1e-12, 1.0, blen)
+                        gu_t, gv_t = bgrad
+                        g00 = gu_t[iy0, ix0][:, None]
+                        g10 = gu_t[iy0, ix1][:, None]
+                        g01 = gu_t[iy1, ix0][:, None]
+                        g11 = gu_t[iy1, ix1][:, None]
+                        gu_s = (g00 * (1.0 - fxw) * (1.0 - fyw) + g10 * fxw * (1.0 - fyw) +
+                                g01 * (1.0 - fxw) * fyw + g11 * fxw * fyw)
+                        h00 = gv_t[iy0, ix0][:, None]
+                        h10 = gv_t[iy0, ix1][:, None]
+                        h01 = gv_t[iy1, ix0][:, None]
+                        h11 = gv_t[iy1, ix1][:, None]
+                        gv_s = (h00 * (1.0 - fxw) * (1.0 - fyw) + h10 * fxw * (1.0 - fyw) +
+                                h01 * (1.0 - fxw) * fyw + h11 * fxw * fyw)
+                        n_shade = (nvec - 0.16 * (gu_s * t_o + gv_s * b_o))
+                        ns_len = np.linalg.norm(n_shade, axis=1, keepdims=True)
+                        n_shade = n_shade / np.where(ns_len < 1e-12, 1.0, ns_len)
+            ndl = np.clip(n_shade @ light_dir, 0.0, 1.0)
+            ndl_fill = np.clip(n_shade @ fill_dir, 0.0, 1.0)
+            ndl_geom = np.clip(nvec @ light_dir, 0.0, 1.0)
+            # 斜射表面使用稍大 bias（slope-scaled bias），避免掠射角自阴影 acne
+            bias_scale = 1.0 + 1.4 * np.clip(1.0 - ndl_geom, 0.0, 1.0)
+            shadow = _shadow_visibility(wpos, shadow_ctx, bias_scale=bias_scale)
+            diffuse = 0.28 + 0.58 * ndl * shadow + 0.14 * ndl_fill
+            hvec = light_dir[None, :] + vdir
+            hlen = np.linalg.norm(hvec, axis=1, keepdims=True)
+            hvec = hvec / np.where(hlen < 1e-12, 1.0, hlen)
+            ndh = np.clip(np.sum(n_shade * hvec, axis=1), 0.0, 1.0)
+            spec_strength = np.where(ndl > 0.02, 1.0, 0.0) * 0.85 * (0.2 + 0.8 * shadow)
+            spec = ks[None, :] * (ndh[:, None] ** ns) * spec_strength[:, None] * 255.0
+            # Schlick Fresnel 环境反射（RGB -> BGR 与纹理缓冲对齐）
+            env_spec = _fresnel_environment_spec(
+                n_shade, vdir, ks, ns, shadow=shadow, light_dir=light_dir)
+            env_bgr = (np.clip(env_spec[:, ::-1], 0.0, 1.0) * 255.0).astype(np.float32)
+            if tex_ok and tex_color is not None:
+                colors = (tex_color * diffuse[:, None].astype(np.float32) +
+                          np.clip(spec, 0, 255).astype(np.float32) + env_bgr)
             else:
                 base = (kd * 255.0).astype(np.float32)[None, :]
                 colors = (base * diffuse[:, None].astype(np.float32) +
-                          np.clip(spec, 0, 255).astype(np.float32))
+                          np.clip(spec, 0, 255).astype(np.float32) + env_bgr)
             ys_idx, xs_idx = np.where(m2)
             yy_dst = y0 + ys_idx
             xx_dst = x0 + xs_idx

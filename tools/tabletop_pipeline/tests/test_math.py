@@ -1008,6 +1008,43 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertGreater(float(occ_front.mean()), 0.5)
         self.assertTrue(np.all((occ_front >= 0.0) & (occ_front <= 1.0)))
 
+    def test_preview_texture_bump_gradients(self):
+        """贴图亮度高度场梯度：竖直阶跃只产生 u 方向梯度，平坦贴图梯度为零。"""
+        from tabletop_pipeline.preview import _texture_bump_gradients
+
+        tex = np.zeros((32, 32, 3), dtype=np.uint8)
+        tex[:, :16] = 240
+        tex[:, 16:] = 20
+        gu, gv = _texture_bump_gradients(tex)
+        self.assertEqual(gu.shape, (32, 32))
+        self.assertGreater(float(np.abs(gu).max()), 0.5)
+        self.assertLess(float(np.abs(gv).max()), 0.05)
+        flat = np.full((16, 16, 3), 128, dtype=np.uint8)
+        gu_f, gv_f = _texture_bump_gradients(flat)
+        self.assertTrue(np.allclose(gu_f, 0.0))
+        self.assertTrue(np.allclose(gv_f, 0.0))
+
+    def test_preview_fresnel_environment_spec(self):
+        """Schlick Fresnel 环境高光：掠射角反射强于正入射，朝上反射亮于朝下。"""
+        from tabletop_pipeline.preview import _fresnel_environment_spec
+
+        ks = np.array([0.15, 0.15, 0.15])
+        v_cam = np.array([[0.0, 0.0, 1.0]])
+        head = np.array([[0.0, 0.0, 1.0]])
+        grazing = np.array([[0.6, 0.8, 0.0]])
+        e_head = _fresnel_environment_spec(head, v_cam, ks, 64.0)
+        e_grazing = _fresnel_environment_spec(grazing, v_cam, ks, 64.0)
+        self.assertGreater(float(e_grazing.mean()), 2.0 * float(e_head.mean()))
+        # 法线与视线正交时反射方向分别朝上(+Y)与朝下(-Y)
+        up_v = np.array([[0.0, -1.0, 0.0]])
+        down_v = np.array([[0.0, 1.0, 0.0]])
+        n = np.array([[0.0, 0.0, 1.0]])
+        e_up = _fresnel_environment_spec(n, up_v, ks, 64.0)
+        e_down = _fresnel_environment_spec(n, down_v, ks, 64.0)
+        self.assertGreater(float(e_up.mean()), float(e_down.mean()))
+        self.assertTrue(np.all(e_up >= 0.0))
+        self.assertTrue(np.all(np.isfinite(e_grazing)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
