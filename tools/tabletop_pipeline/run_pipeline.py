@@ -17,12 +17,13 @@ from typing import Any
 import numpy as np
 
 from .annotate import load_annotations
-from .camera import pose_for_output_json, solve_camera_pose
+from .camera import intrinsics_from_image, pose_for_output_json, solve_camera_pose
 from .detect import detect_objects, resolve_model_path
 from .export_scene import export_scene_dir
 from .homography import rectify_top_image
 from .io_utils import ensure_dir, imwrite_unicode, imread_unicode, load_json, load_json_if_exists, save_json
 from .layout import solve_layout
+from .metrology import complete_rectangle_corner, measure_view1_objects
 from .preview import render_scene_preview
 from .textures import resize_max, synthesize_clean_tabletop
 from .validate import validate_scene_dir
@@ -78,24 +79,64 @@ def _load_spec(root: str | Path, scene: str, spec_arg: str | None) -> tuple[dict
     return spec, sp
 
 
+def _complete_corners(image_path: Path, raw_corners: Any, table_cm: list[float],
+                      camera_cfg: dict[str, Any] | None, missing_index: int | None,
+                      prefer: str, roll_prior_deg: float = 0.0) -> dict[str, Any]:
+    """允许桌面角点标注只有 3 个可见角（或用 null 占位被遮挡角），自动恢复第 4 角。"""
+    intr = intrinsics_from_image(image_path, camera_cfg)
+    comp = complete_rectangle_corner(
+        raw_corners, table_cm, K=intr["K"], missing_index=missing_index,
+        image_size=(intr["width"], intr["height"]), prefer=prefer,
+        roll_prior_deg=roll_prior_deg)
+    comp["intrinsics"] = {
+        "width": intr["width"], "height": intr["height"],
+        "fx": intr["fx"], "fy": intr["fy"],
+        "focal_35mm": intr["focal_35mm"], "focal_35mm_source": intr["focal_35mm_source"],
+    }
+    return comp
+
+
+def _completion_brief(comp: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not comp or comp.get("missing_index") is None:
+        return None
+    keys = ("missing_index", "method", "completed", "ambiguous", "confidence", "note",
+            "corners_px", "parallelogram_px", "pose", "intrinsics", "score_gap")
+    return {k: comp.get(k) for k in keys if k in comp}
+
+
 def _ensure_rectified_top(root: str | Path, scene: str, spec: dict[str, Any], ann: dict[str, Any],
-                          px_per_cm: float) -> tuple[Path, np.ndarray, np.ndarray, Path]:
+                          px_per_cm: float) -> tuple[Path, np.ndarray, np.ndarray, Path, dict[str, Any]]:
     input_dir = scene_input_dir(root, scene)
     top_path = _resolve_top_path(input_dir)
-    corners = ann.get("top_corners")
-    if not corners or len(corners) != 4:
+    corners_raw = ann.get("top_corners")
+    if not corners_raw:
         raise ValueError(
             f"annotations 缺少 top_corners（{annotations_path(root, scene)}）。请先运行：\n"
             f"  python -m tabletop_pipeline.annotate corners --scene {scene} --image top\n"
-            f"或使用 set-corners 直接写入四角像素坐标。")
+            f"或使用 set-corners 直接写入四角像素坐标（被遮挡的一角可写 null 并配 top_missing_corner）。")
+    top_comp = _complete_corners(
+        top_path, corners_raw, spec["table_cm"], spec.get("camera"),
+        missing_index=ann.get("top_missing_corner"), prefer="top")
+    corners = top_comp["corners_px"]
+    if top_comp.get("missing_index") is not None:
+        print(f"[top] 由 3 个可见角恢复缺失角 #{top_comp['missing_index']}："
+              f"method={top_comp.get('method')} confidence={top_comp.get('confidence')} "
+              f"ambiguous={top_comp.get('ambiguous')}")
+        if top_comp.get("note"):
+            print(f"[top] 说明：{top_comp['note']}")
     img = imread_unicode(top_path)
     rect, H, _M = rectify_top_image(img, corners, spec["table_cm"], px_per_cm)
     wdir = ensure_dir(work_dir(root, scene))
     rect_path = wdir / "top_rectified.png"
     imwrite_unicode(rect_path, rect)
-    save_json(wdir / "top_homography.json", {"H_img_to_world_cm": H, "table_cm": spec["table_cm"],
-                                             "px_per_cm": px_per_cm, "corners_px": corners})
-    return top_path, rect, H, rect_path
+    save_json(wdir / "top_homography.json", {
+        "H_img_to_world_cm": H, "table_cm": spec["table_cm"],
+        "px_per_cm": px_per_cm, "corners_px": corners,
+        "corner_completion": _completion_brief(top_comp),
+    })
+    if top_comp.get("missing_index") is not None:
+        save_json(wdir / "top_corner_completion.json", _completion_brief(top_comp))
+    return top_path, rect, H, rect_path, top_comp
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
@@ -103,7 +144,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     scene = args.scene
     spec, spec_path = _load_spec(root, scene, args.spec)
     ann = load_annotations(root, scene)
-    top_path, rect, H, rect_path = _ensure_rectified_top(root, scene, spec, ann, args.px_per_cm)
+    top_path, rect, H, rect_path, top_comp = _ensure_rectified_top(root, scene, spec, ann, args.px_per_cm)
     wdir = ensure_dir(work_dir(root, scene))
     pdir = ensure_dir(process_dir(root, scene))
 
@@ -122,7 +163,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     # 过程可视化
     imwrite_unicode(pdir / "01_rectified_top.jpg", resize_max(rect, 1400), quality=92)
     draw_detections(top_path, detections, pdir / "02_detections.jpg",
-                    manual_boxes=ann.get("manual_boxes"), corners_px=ann.get("top_corners"))
+                    manual_boxes=ann.get("manual_boxes"), corners_px=top_comp["corners_px"],
+                    completed_corner_indices=[top_comp["missing_index"]] if top_comp.get("missing_index") is not None else None)
 
     def _brief(d):
         return {k: v for k, v in d.items() if k != "mask_polygon"} | {"has_mask": d.get("mask_polygon") is not None}
@@ -146,32 +188,37 @@ def cmd_build(args: argparse.Namespace) -> int:
     wdir = ensure_dir(work_dir(root, scene))
     pdir = ensure_dir(process_dir(root, scene))
 
-    top_path, rect_top, H, _rect_path = _ensure_rectified_top(root, scene, spec, ann, args.px_per_cm)
+    top_path, rect_top, H, _rect_path, top_comp = _ensure_rectified_top(
+        root, scene, spec, ann, args.px_per_cm)
+    if top_comp.get("missing_index") is not None:
+        # 内存中使用补全后的四角，供检测叠加图/后续步骤统一使用（不写回源 annotations）
+        ann = {**ann, "top_corners": top_comp["corners_px"]}
     det_path = wdir / "detections.json"
     detections = load_json(det_path) if det_path.exists() else []
     if not detections:
         print("[build] 提示：未加载到 YOLO 检测结果（work/<scene>/detections.json），仅使用人工补标/规格兜底。")
 
-    spec_dir = spec_path.parent
-    layout = solve_layout(spec, detections, ann, H, input_root=root / "01_采集与原始资产",
-                          spec_dir=spec_dir, rect_top_bgr=rect_top,
-                          table_px_per_cm=args.px_per_cm)
-    save_json(wdir / "layout.json", layout)
-
-    # 清除桌面纹理中的物体/阴影残影（TabletopGen 风格：先把物体从桌面图移除再贴回桌面）
-    desk_clean_info: dict[str, Any] = {"used": False}
-    desk_texture = rect_top
-    if bool(spec.get("clean_desk_texture", True)):
-        desk_texture, desk_mask, desk_clean_info = synthesize_clean_tabletop(
-            rect_top, layout, ann, detections, H, spec["table_cm"], args.px_per_cm)
-    save_json(wdir / "desk_texture_clean.json", desk_clean_info)
-
-    # 相机位姿
+    # 相机位姿：先于布局求解，使 view1 单视图度量（高度/底面轮廓）可参与布局尺寸确定。
     view1_path = _resolve_view1_path(input_dir)
     camera_pose = None
     camera_metrics = None
-    if view1_path is not None and ann.get("view1_corners") and len(ann["view1_corners"]) == 4:
-        camera_pose = solve_camera_pose(view1_path, ann["view1_corners"], spec["table_cm"],
+    view1_comp = None
+    view1_metrology: dict[str, Any] = {"heights": {}, "footprints": {}, "warnings": []}
+    if view1_path is not None and ann.get("view1_corners"):
+        view1_comp = _complete_corners(
+            view1_path, ann.get("view1_corners"), spec["table_cm"], spec.get("camera"),
+            missing_index=ann.get("view1_missing_corner"), prefer="oblique",
+            roll_prior_deg=float(ann.get("view1_camera_roll_deg", 0.0) or 0.0))
+        view1_corners = view1_comp["corners_px"]
+        if view1_comp.get("missing_index") is not None:
+            save_json(wdir / "view1_corner_completion.json", _completion_brief(view1_comp))
+            print(f"[view1] 由 3 个可见角恢复缺失角 #{view1_comp['missing_index']}："
+                  f"method={view1_comp.get('method')} confidence={view1_comp.get('confidence')} "
+                  f"ambiguous={view1_comp.get('ambiguous')}")
+            if view1_comp.get("note"):
+                print(f"[view1] 说明：{view1_comp['note']}")
+            ann = {**ann, "view1_corners": view1_corners}
+        camera_pose = solve_camera_pose(view1_path, view1_corners, spec["table_cm"],
                                         spec.get("camera"), eval_points=ann.get("eval_points"))
         save_json(wdir / "camera.json", pose_for_output_json(camera_pose))
         camera_metrics = {
@@ -190,10 +237,38 @@ def cmd_build(args: argparse.Namespace) -> int:
             "roll_error_deg": camera_pose["roll_error_deg"],
             "camera_valid": camera_pose["valid"],
             "camera_in_front_of_table": camera_pose["camera_in_front_of_table"],
+            "view1_corner_completion": _completion_brief(view1_comp),
         }
         save_json(pdir / "camera_metrics.json", camera_metrics)
+        view1_metrology = measure_view1_objects(ann, camera_pose)
+        if view1_metrology.get("heights") or view1_metrology.get("footprints"):
+            save_json(wdir / "view1_metrology.json", view1_metrology)
+            for oid, hr in view1_metrology.get("heights", {}).items():
+                if hr.get("ok"):
+                    print(f"[view1] 单视图高度 {oid}: {hr['height_cm']:.2f}cm "
+                          f"(残差 {hr['reprojection_error_px']:.2f}px)")
+            for oid, fp in view1_metrology.get("footprints", {}).items():
+                print(f"[view1] 底面单应反投影 {oid}: {fp['width_cm']:.1f}×{fp['depth_cm']:.1f}cm")
+        for w in view1_metrology.get("warnings", []):
+            print(f"[view1] 提示: {w}")
     else:
         print("[build] 提示：未找到 view1_corners，使用默认兜底相机（不计算重投影误差）。")
+
+    spec_dir = spec_path.parent
+    layout = solve_layout(spec, detections, ann, H, input_root=root / "01_采集与原始资产",
+                          spec_dir=spec_dir, rect_top_bgr=rect_top,
+                          table_px_per_cm=args.px_per_cm,
+                          view1_metrology=view1_metrology if (view1_metrology.get("heights")
+                                                             or view1_metrology.get("footprints")) else None)
+    save_json(wdir / "layout.json", layout)
+
+    # 清除桌面纹理中的物体/阴影残影（TabletopGen 风格：先把物体从桌面图移除再贴回桌面）
+    desk_clean_info: dict[str, Any] = {"used": False}
+    desk_texture = rect_top
+    if bool(spec.get("clean_desk_texture", True)):
+        desk_texture, desk_mask, desk_clean_info = synthesize_clean_tabletop(
+            rect_top, layout, ann, detections, H, spec["table_cm"], args.px_per_cm)
+    save_json(wdir / "desk_texture_clean.json", desk_clean_info)
 
     # 导出 Dandelion 场景
     out_scene = scene_output_dir(root, scene)
@@ -219,18 +294,23 @@ def cmd_build(args: argparse.Namespace) -> int:
             vis_mask[desk_mask > 0].astype(np.float32) * 0.45 + np.array([40, 40, 230], np.float32) * 0.55
         ).astype(np.uint8)
         imwrite_unicode(pdir / "01c_desk_texture_mask.jpg", resize_max(vis_mask, 1400), quality=90)
-    draw_detections(top_path, detections, pdir / "02_detections.jpg",
-                    manual_boxes=ann.get("manual_boxes"), corners_px=ann.get("top_corners"))
+    draw_detections(
+        top_path, detections, pdir / "02_detections.jpg",
+        manual_boxes=ann.get("manual_boxes"), corners_px=ann.get("top_corners"),
+        completed_corner_indices=[top_comp["missing_index"]] if top_comp.get("missing_index") is not None else None)
     draw_layout_topview(layout, pdir / "03_layout_topview.png")
     if camera_pose is not None and view1_path is not None:
+        v1_completed = [view1_comp["missing_index"]] if view1_comp and view1_comp.get("missing_index") is not None else None
         draw_camera_overlay(view1_path, camera_pose, layout,
                             pdir / "04_camera_reprojection.jpg",
                             table_cm=spec["table_cm"],
-                            corners_clicked_px=ann.get("view1_corners"), show_layout=False)
+                            corners_clicked_px=ann.get("view1_corners"), show_layout=False,
+                            completed_corner_indices=v1_completed)
         draw_camera_overlay(view1_path, camera_pose, layout,
                             pdir / "05_layout_on_view1.jpg",
                             table_cm=spec["table_cm"],
-                            corners_clicked_px=ann.get("view1_corners"), show_layout=True)
+                            corners_clicked_px=ann.get("view1_corners"), show_layout=True,
+                            completed_corner_indices=v1_completed)
         if camera_pose.get("eval_points"):
             draw_eval_points(view1_path, camera_pose, pdir / "06_eval_points.jpg")
     tex_items = [(o.get("id", ""), out_scene / o["texture"])
@@ -257,7 +337,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             {k: o.get(k) for k in (
                 "id", "label", "shape", "is_external", "center_xz_cm", "base_y_cm", "height_cm",
                 "width_cm", "depth_cm", "collision_width_cm", "collision_depth_cm", "yaw_deg",
-                "footprint_source", "measured_from", "silhouette_fit",
+                "height_source", "footprint_source", "measured_from", "silhouette_fit",
                 "needs_review", "adjustments_cm", "on_top_of")}
             for o in layout["objects"]
         ],

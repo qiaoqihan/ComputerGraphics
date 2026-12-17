@@ -184,9 +184,11 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("corners", parents=[common], help="交互点击桌面四角")
     sp.add_argument("--image", default="top", help="top 或 view1（或图像路径）")
 
-    sp = sub.add_parser("set-corners", parents=[common], help="非交互写入桌面四角")
+    sp = sub.add_parser("set-corners", parents=[common], help="非交互写入桌面四角（可只给 3 点 + --missing）")
     sp.add_argument("--image", default="top")
-    sp.add_argument("--points", required=True, help='像素坐标 "x1,y1;x2,y2;x3,y3;x4,y4"')
+    sp.add_argument("--points", required=True, help='像素坐标 "x1,y1;x2,y2;x3,y3;x4,y4"（--missing 时给 3 点）')
+    sp.add_argument("--missing", type=int, default=None, choices=[0, 1, 2, 3],
+                    help="被遮挡角序号 0=后左 1=后右 2=前右 3=前左；将写入 null 与 <image>_missing_corner")
 
     sp = sub.add_parser("box", parents=[common], help="交互补标一个物体的 2D 框")
     sp.add_argument("--id", required=True, help="与 objects_spec.json 中 id 对应")
@@ -257,9 +259,19 @@ def main(argv: list[str] | None = None) -> int:
             ann[key] = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
         else:
             pts = _parse_points(args.points)
-            if len(pts) != 4:
-                raise ValueError("--points 需要 4 个点")
-            ann[key] = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
+            missing = args.missing
+            if missing is not None:
+                if len(pts) != 3:
+                    raise ValueError("指定 --missing 时 --points 需要 3 个可见角点")
+                out: list[Any] = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
+                out.insert(missing, None)
+                ann[key] = out
+                prefix = "top" if key == "top_corners" else "view1"
+                ann[f"{prefix}_missing_corner"] = missing
+            else:
+                if len(pts) != 4:
+                    raise ValueError("--points 需要 4 个点（仅 3 个可见角时加 --missing 0/1/2/3）")
+                ann[key] = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
         p = save_annotations(root, scene, ann)
         print(f"已写入 {key}: {ann[key]} -> {p}")
         return 0

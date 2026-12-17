@@ -30,11 +30,18 @@ def color_for_id(key: str) -> tuple[int, int, int]:
 
 def draw_detections(image_path: str | Path, detections: list[dict[str, Any]], out_path: str | Path,
                     manual_boxes: list[dict[str, Any]] | None = None,
-                    corners_px: list | None = None) -> None:
+                    corners_px: list | None = None,
+                    completed_corner_indices: list[int] | None = None) -> None:
     img = imread_unicode(image_path).copy()
     if corners_px is not None:
         pts = np.asarray(corners_px, dtype=np.int32).reshape(-1, 2)
         cv2.polylines(img, [pts], True, (0, 255, 255), 2)
+        for idx in (completed_corner_indices or []):
+            if 0 <= int(idx) < len(pts):
+                c = pts[int(idx)]
+                cv2.circle(img, (int(c[0]), int(c[1])), 11, (255, 0, 255), 3)
+                cv2.putText(img, "recovered", (int(c[0]) + 12, int(c[1]) - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
     for i, d in enumerate(detections):
         col = PALETTE_BGR[i % len(PALETTE_BGR)]
         poly = d.get("mask_polygon")
@@ -135,7 +142,8 @@ def _polyline_3d_box(cx: float, cz: float, w: float, d: float, yaw: float, y0: f
 
 def draw_camera_overlay(view1_path: str | Path, camera_pose: dict[str, Any], layout: dict[str, Any],
                         out_path: str | Path, table_cm: list[float] | None = None,
-                        corners_clicked_px: list | None = None, show_layout: bool = True) -> None:
+                        corners_clicked_px: list | None = None, show_layout: bool = True,
+                        completed_corner_indices: list[int] | None = None) -> None:
     """在 view1 照片上叠加：桌面四角（点击/重投影）与各物体投影线框。"""
     img = imread_unicode(view1_path).copy()
     table_cm = table_cm or layout.get("table_cm", [120.0, 60.0])
@@ -152,7 +160,12 @@ def draw_camera_overlay(view1_path: str | Path, camera_pose: dict[str, Any], lay
     if corners_clicked_px is not None:
         cp = np.asarray(corners_clicked_px, dtype=np.float64).reshape(-1, 2)
         for i, p in enumerate(cp):
-            cv2.circle(img, (int(round(p[0])), int(round(p[1]))), 7, (0, 0, 255), 2)
+            is_completed = bool(completed_corner_indices and i in completed_corner_indices)
+            cv2.circle(img, (int(round(p[0])), int(round(p[1]))), 9 if is_completed else 7,
+                       (255, 0, 255) if is_completed else (0, 0, 255), 3 if is_completed else 2)
+            if is_completed:
+                cv2.putText(img, "recovered corner", (int(p[0]) + 10, int(p[1]) - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
         # 连接点击点（红）与重投影点（黄）的误差线
         for p_clk, p_proj in zip(cp, proj):
             err = float(np.linalg.norm(p_clk - p_proj))

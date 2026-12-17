@@ -178,8 +178,14 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                  collision_eps_cm: float = 0.02, table_margin_cm: float = 0.4,
                  max_iters: int = 80,
                  rect_top_bgr: np.ndarray | None = None,
-                 table_px_per_cm: float | None = None) -> dict[str, Any]:
-    """核心布局求解，返回 layout.json 结构。"""
+                 table_px_per_cm: float | None = None,
+                 view1_metrology: dict[str, Any] | None = None) -> dict[str, Any]:
+    """核心布局求解，返回 layout.json 结构。
+
+    view1_metrology 可选：由 `metrology.measure_view1_objects` 从 view1 图像 +
+    已知桌面尺度求出的物体高度/底面足迹（单视图度量），在规格未显式给定高度
+    或俯拍图缺少该物体标注时作为度量结果参与布局。
+    """
     annotations = annotations or {}
     input_root = Path(input_root)
     spec_dir = Path(spec_dir) if spec_dir else input_root
@@ -190,6 +196,11 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
     table_height = float(spec.get("table_height_cm", 75.0))
 
     warnings: list[str] = []
+    view1_metrology = view1_metrology or {}
+    met_heights = {_norm(k): v for k, v in (view1_metrology.get("heights") or {}).items()
+                   if isinstance(v, dict) and v.get("ok")}
+    met_footprints = {_norm(k): v for k, v in (view1_metrology.get("footprints") or {}).items()
+                      if isinstance(v, dict) and v.get("ok")}
     manual_boxes: dict[str, dict[str, Any]] = {}
     for mb in annotations.get("manual_boxes", []) or []:
         key = mb.get("id") or mb.get("label")
@@ -224,6 +235,15 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         label = str(obj.get("label", oid))
         keys = _candidate_labels(obj)
         keys.add(_norm(oid)); keys.add(_norm(label))
+        met_height_info = None
+        met_footprint_info = None
+        for k in (_norm(oid), _norm(label)):
+            if met_height_info is None and k in met_heights:
+                met_height_info = met_heights[k]
+            if met_footprint_info is None and k in met_footprints:
+                met_footprint_info = met_footprints[k]
+        used_metrology: dict[str, Any] = {}
+        height_source = "default"
         shape = infer_shape(label, obj.get("shape"))
         external = _is_external(obj)
         measured_from = ""
@@ -304,20 +324,38 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             if used_mask and fp.source == "mask" and poly_world is not None:
                 silhouette_poly_world = poly_world
         else:
-            # 5) 规格文件直接给定的兜底位置/尺寸（或默认占位）
-            fb_pos = obj.get("fallback_position_cm") or position_overrides.get(_norm(oid))
-            fb_size = obj.get("fallback_footprint_cm") or size_overrides.get(_norm(oid)) or obj.get("footprint_cm")
-            if fb_pos is not None and fb_size is not None:
-                fp = OrientedFootprint(cx=float(fb_pos[0]), cz=float(fb_pos[1]),
-                                       width=float(fb_size[0]), depth=float(fb_size[1]),
-                                       yaw_deg=0.0, source="fallback")
-                measured_from = "spec_fallback"
-                warnings.append(f"{oid}: 未匹配到检测/补标，使用规格文件中的兜底位置与尺寸（需人工核对）")
+            # 4.5) view1 底面多边形单应反投影（只知桌面尺度时的备用度量）
+            if met_footprint_info is not None:
+                poly_world_met = np.asarray(met_footprint_info["polygon_world"], dtype=np.float64)
+                fp = OrientedFootprint(
+                    cx=float(met_footprint_info["cx"]),
+                    cz=float(met_footprint_info["cz"]),
+                    width=float(met_footprint_info["width_cm"]),
+                    depth=float(met_footprint_info["depth_cm"]),
+                    yaw_deg=float(met_footprint_info["yaw_deg"]),
+                    source="view1_base_polygon",
+                    raw_quad_world=poly_world_met,
+                )
+                measured_from = "view1_base_polygon"
+                poly_world = poly_world_met
+                silhouette_poly_world = poly_world_met
+                mask_polygon_world = np.round(poly_world_met, 3).tolist()
+                used_metrology["footprint"] = met_footprint_info
             else:
-                # 暂放桌面中心，后面 collide 逻辑会推开；标记 needs_review
-                fp = OrientedFootprint(cx=0.0, cz=0.0, width=14.0, depth=10.0, yaw_deg=0.0, source="placeholder")
-                measured_from = "placeholder"
-                warnings.append(f"{oid}: 未匹配到检测/补标，也没有兜底数据，已放在中心占位（needs_review）")
+                # 5) 规格文件直接给定的兜底位置/尺寸（或默认占位）
+                fb_pos = obj.get("fallback_position_cm") or position_overrides.get(_norm(oid))
+                fb_size = obj.get("fallback_footprint_cm") or size_overrides.get(_norm(oid)) or obj.get("footprint_cm")
+                if fb_pos is not None and fb_size is not None:
+                    fp = OrientedFootprint(cx=float(fb_pos[0]), cz=float(fb_pos[1]),
+                                           width=float(fb_size[0]), depth=float(fb_size[1]),
+                                           yaw_deg=0.0, source="fallback")
+                    measured_from = "spec_fallback"
+                    warnings.append(f"{oid}: 未匹配到检测/补标，使用规格文件中的兜底位置与尺寸（需人工核对）")
+                else:
+                    # 暂放桌面中心，后面 collide 逻辑会推开；标记 needs_review
+                    fp = OrientedFootprint(cx=0.0, cz=0.0, width=14.0, depth=10.0, yaw_deg=0.0, source="placeholder")
+                    measured_from = "placeholder"
+                    warnings.append(f"{oid}: 未匹配到检测/补标，也没有兜底数据，已放在中心占位（needs_review）")
 
         assert fp is not None
         # 实例轮廓拟合（TabletopGen DRO 思路的轻量实现）：用程序化轮廓模板 /
@@ -423,6 +461,12 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                     h_est = info["aspect_height_over_long"] * fp.width
                     if obj.get("height_cm") is not None:
                         h_est = float(obj["height_cm"])
+                        height_source = "spec"
+                    elif met_height_info is not None:
+                        h_est = float(met_height_info["height_cm"])
+                        height_source = "view1_metrology"
+                        measured_from += "+view1_metrology_height"
+                        used_metrology["height"] = met_height_info
                     else:
                         # 用资产自身长宽比修正深度（避免视觉上超出/不足检测框）
                         ratio = min(info["extents_raw"][0], info["extents_raw"][2]) / max(info["extents_raw"][0], info["extents_raw"][2])
@@ -432,6 +476,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                                 f"{oid}: 资产自身长宽比给出深度 {asset_depth:.1f}cm 与检测深度 {fp.depth:.1f}cm 相差>20%，"
                                 f"碰撞检测取较大值")
                             fp.depth = max(fp.depth, asset_depth)
+                        height_source = "asset_aspect"
                     height_cm = float(h_est)
                     proc_dims = {}
                 except Exception as e:
@@ -439,7 +484,18 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                     external = False
                     asset_path = None
         if not external:
-            height_cm, proc_dims = _procedural_dims_and_height(obj, fp.width, fp.depth)
+            has_explicit_height = bool(obj.get("height_cm") is not None or obj.get("thickness_cm") is not None)
+            if met_height_info is not None and not has_explicit_height:
+                # 规格未给高度时，用 view1 单视图度量高度（仅依赖桌面物理尺度 + 相机位姿）
+                obj_dims = dict(obj)
+                obj_dims["height_cm"] = float(met_height_info["height_cm"])
+                height_cm, proc_dims = _procedural_dims_and_height(obj_dims, fp.width, fp.depth)
+                height_source = "view1_metrology"
+                measured_from += "+view1_metrology_height"
+                used_metrology["height"] = met_height_info
+            else:
+                height_cm, proc_dims = _procedural_dims_and_height(obj, fp.width, fp.depth)
+                height_source = "spec" if has_explicit_height else "default"
             if shape in ("cylinder", "mug", "vase"):
                 # 程序化几何是圆形的，足迹也统一成等直径圆的外接方形，避免碰撞检测用拉长矩形
                 diameter = 2.0 * float(proc_dims.get("radius", 0.5 * min(fp.width, fp.depth)))
@@ -495,6 +551,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             "center_xz_cm": [float(fp.cx), float(fp.cz)],
             "base_y_cm": 0.0,
             "height_cm": float(height_cm),
+            "height_source": height_source,
+            "view1_metrology": used_metrology or None,
             "width_cm": float(fp.width),
             "depth_cm": float(fp.depth),
             "collision_width_cm": float(collision_w),

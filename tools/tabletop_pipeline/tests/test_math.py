@@ -1045,6 +1045,160 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertTrue(np.all(e_up >= 0.0))
         self.assertTrue(np.all(np.isfinite(e_grazing)))
 
+    def test_metrology_partial_corners_and_parallelogram(self):
+        """部分角点解析与仿射平行四边形补角。"""
+        from tabletop_pipeline.metrology import (
+            complete_rectangle_corner,
+            parse_partial_rect_corners,
+            parallelogram_fourth_corner,
+        )
+
+        corners = np.array([[100.0, 120.0], [500.0, 140.0], [480.0, 380.0], [80.0, 360.0]])
+        # 4 项含 None
+        p = parse_partial_rect_corners([corners[0].tolist(), None, corners[2].tolist(), corners[3].tolist()])
+        self.assertEqual(p["missing_index"], 1)
+        self.assertEqual(p["observed_indices"], [0, 2, 3])
+        self.assertFalse(p["is_complete"])
+        # 3 点 + 显式 missing_index
+        p2 = parse_partial_rect_corners([corners[0].tolist(), corners[1].tolist(), corners[2].tolist()],
+                                        missing_index=3)
+        self.assertEqual(p2["missing_index"], 3)
+        self.assertTrue(np.allclose(p2["points_px"][3], np.nan, equal_nan=True))
+        # 3 点未指定 missing_index 应报错
+        with self.assertRaises(ValueError):
+            parse_partial_rect_corners(corners[:3].tolist())
+        # 无内参时使用平行四边形补角：P0+P2 = P1+P3
+        res = complete_rectangle_corner([None, corners[1].tolist(), corners[2].tolist(), corners[3].tolist()],
+                                        [120.0, 60.0, 3.0], K=None)
+        self.assertEqual(res["method"], "parallelogram_no_intrinsics")
+        para = corners[1] + corners[3] - corners[2]
+        self.assertTrue(np.allclose(res["corners_px"][0], para, atol=1e-6))
+        self.assertTrue(np.allclose(parallelogram_fourth_corner(corners, 0), para))
+
+    def test_metrology_complete_fourth_corner_p3p(self):
+        """矩形桌面 3 可见角 + 内参 -> P3P 恢复第 4 角，并保持正确相机侧。"""
+        import cv2
+        from tabletop_pipeline.homography import table_world_corners_cm
+        from tabletop_pipeline.metrology import complete_rectangle_corner
+
+        table_cm = [120.0, 60.0, 3.0]
+        xz = table_world_corners_cm(table_cm)
+        world = np.column_stack([xz[:, 0], np.zeros(4), xz[:, 1]])
+        W, H = 1600, 1200
+        K = np.array([[1200.0, 0.0, 800.0], [0.0, 1200.0, 600.0], [0.0, 0.0, 1.0]])
+        # 类似 view1 的前上方斜拍位姿（世界 -> 相机）
+        C = np.array([60.0, 80.0, 120.0])
+        f = -C / np.linalg.norm(C)
+        r = np.cross(f, np.array([0.0, 1.0, 0.0])); r /= np.linalg.norm(r)
+        up = np.cross(r, f)
+        R = np.stack([r, -up, f], axis=0)
+        rvec, _ = cv2.Rodrigues(R)
+        tvec = (-R @ C).reshape(3, 1)
+        proj, _ = cv2.projectPoints(world, rvec, tvec, K, None)
+        proj = proj.reshape(4, 2)
+        for miss in range(4):
+            raw = [None if i == miss else proj[i].tolist() for i in range(4)]
+            res = complete_rectangle_corner(raw, table_cm, K=K, image_size=(W, H), prefer="oblique")
+            self.assertTrue(res["completed"])
+            self.assertTrue(res["method"].startswith("p3p_"), res)
+            got = np.asarray(res["corners_px"][miss])
+            self.assertLess(float(np.linalg.norm(got - proj[miss])), 1.5)
+        # 俯拍模式：光轴垂直向下 + 较小横向偏移
+        C_top = np.array([4.0, 180.0, 6.0])
+        f = -C_top / np.linalg.norm(C_top)
+        r = np.cross(f, np.array([0.0, 1.0, 0.0])); r /= np.linalg.norm(r)
+        up = np.cross(r, f)
+        R_top = np.stack([r, -up, f], axis=0)
+        rv_t, _ = cv2.Rodrigues(R_top)
+        tv_t = (-R_top @ C_top).reshape(3, 1)
+        proj_top, _ = cv2.projectPoints(world, rv_t, tv_t, K, None)
+        proj_top = proj_top.reshape(4, 2)
+        raw_top = [proj_top[0].tolist(), None, proj_top[2].tolist(), proj_top[3].tolist()]
+        res_top = complete_rectangle_corner(raw_top, table_cm, K=K, image_size=(W, H), prefer="top")
+        self.assertTrue(res_top["completed"])
+        self.assertTrue(res_top["method"].startswith("p3p_"), res_top)
+        self.assertLess(float(np.linalg.norm(np.asarray(res_top["corners_px"][1]) - proj_top[1])), 1.5)
+
+    def test_metrology_single_view_height_and_footprint(self):
+        """已知桌面尺度 + view1 位姿：由底部/顶部像素恢复高度，由底面轮廓恢复足迹尺寸。"""
+        import cv2
+        from tabletop_pipeline.metrology import (
+            footprint_from_view1_polygon,
+            height_from_base_and_top_pixels,
+            measure_view1_objects,
+            table_homography_from_pose,
+        )
+        from tabletop_pipeline.homography import apply_homography
+
+        W, H = 1600, 1200
+        K = np.array([[1200.0, 0.0, 800.0], [0.0, 1200.0, 600.0], [0.0, 0.0, 1.0]])
+        C = np.array([30.0, 85.0, 130.0])
+        f = -C / np.linalg.norm(C)
+        r = np.cross(f, np.array([0.0, 1.0, 0.0])); r /= np.linalg.norm(r)
+        up = np.cross(r, f)
+        R = np.stack([r, -up, f], axis=0)
+        rvec, _ = cv2.Rodrigues(R)
+        tvec = (-R @ C).reshape(3, 1)
+        pose = {"K": K, "R_world_to_cam": R, "rvec": rvec.reshape(3), "tvec": tvec.reshape(3)}
+
+        def proj(pts):
+            out, _ = cv2.projectPoints(np.asarray(pts, dtype=np.float64), rvec, tvec, K, None)
+            return out.reshape(-1, 2)
+
+        # 高度：世界 (20,0,10) 处高 12cm 的竖直物体
+        base_xyz = np.array([20.0, 0.0, 10.0])
+        top_xyz = np.array([20.0, 12.0, 10.0])
+        bpx = proj(base_xyz.reshape(1, 3))[0]
+        tpx = proj(top_xyz.reshape(1, 3))[0]
+        hres = height_from_base_and_top_pixels(bpx, tpx, pose)
+        self.assertTrue(hres["ok"], hres)
+        self.assertAlmostEqual(float(hres["height_cm"]), 12.0, places=3)
+        self.assertLess(float(hres["reprojection_error_px"]), 1e-3)
+
+        # 足迹：桌面平面上的 20×10 cm 矩形（中心 (10,5)）
+        rect_xz = np.array([[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]])
+        poly_px = proj(np.column_stack([rect_xz[:, 0], np.zeros(4), rect_xz[:, 1]]))
+        fres = footprint_from_view1_polygon(poly_px, pose)
+        self.assertAlmostEqual(float(fres["width_cm"]), 20.0, places=2)
+        self.assertAlmostEqual(float(fres["depth_cm"]), 10.0, places=2)
+        self.assertAlmostEqual(float(fres["cx"]), 10.0, places=2)
+        self.assertAlmostEqual(float(fres["cz"]), 5.0, places=2)
+
+        # H_img_to_world 与观测角点一致
+        H_iw = table_homography_from_pose(pose)
+        world_corners_xz = np.array([[-60.0, -30.0], [60.0, -30.0], [60.0, 30.0], [-60.0, 30.0]])
+        img_corners = apply_homography(np.linalg.inv(H_iw), world_corners_xz)
+        world_back = apply_homography(H_iw, img_corners)
+        self.assertTrue(np.allclose(world_back, world_corners_xz, atol=1e-6))
+
+        # 度量汇总接口
+        ann = {
+            "view1_object_metrics": [{
+                "id": "book1", "base_px": bpx.tolist(), "top_px": tpx.tolist(),
+                "base_polygon_px": poly_px.tolist(),
+            }]
+        }
+        meas = measure_view1_objects(ann, pose)
+        self.assertIn("book1", meas["heights"])
+        self.assertTrue(meas["heights"]["book1"]["ok"])
+        self.assertIn("book1", meas["footprints"])
+        self.assertAlmostEqual(float(meas["footprints"]["book1"]["width_cm"]), 20.0, places=2)
+
+        # 布局集成：无俯拍检测/补标且规格未给高度时，由 view1 度量提供尺寸与高度
+        from tabletop_pipeline.layout import solve_layout
+        spec = {
+            "scene": "t", "table_cm": [120.0, 60.0, 3.0],
+            "objects": [{"id": "book1", "label": "book", "source": "procedural", "shape": "book"}],
+        }
+        layout = solve_layout(spec, [], {}, np.eye(3), input_root=".",
+                              view1_metrology={"heights": meas["heights"], "footprints": meas["footprints"]})
+        ent = layout["objects"][0]
+        self.assertAlmostEqual(float(ent["height_cm"]), 12.0, places=2)
+        self.assertEqual(ent["height_source"], "view1_metrology")
+        self.assertAlmostEqual(float(ent["width_cm"]), 20.0, places=2)
+        self.assertAlmostEqual(float(ent["depth_cm"]), 10.0, places=2)
+        self.assertEqual(ent["footprint_source"], "view1_base_polygon")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
