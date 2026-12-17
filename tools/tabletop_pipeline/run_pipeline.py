@@ -17,13 +17,19 @@ from typing import Any
 import numpy as np
 
 from .annotate import load_annotations
-from .camera import intrinsics_from_image, pose_for_output_json, solve_camera_pose
+from .camera import image_size, intrinsics_from_image, pose_for_output_json, solve_camera_pose
+from .circle_table import (
+    homography_ellipse_to_table,
+    parse_ellipse_annotation,
+    resolve_table_geometry,
+    solve_circle_camera_pose,
+)
 from .detect import detect_objects, resolve_model_path
 from .export_scene import export_scene_dir
-from .homography import rectify_top_image
+from .homography import rectify_top_image, rectify_top_image_with_H
 from .io_utils import ensure_dir, imwrite_unicode, imread_unicode, load_json, load_json_if_exists, save_json
 from .layout import solve_layout
-from .metrology import complete_rectangle_corner, measure_view1_objects
+from .metrology import complete_rectangle_corner, measure_view1_objects, table_homography_from_pose
 from .preview import render_scene_preview
 from .textures import resize_max, synthesize_clean_tabletop
 from .validate import validate_scene_dir
@@ -104,10 +110,95 @@ def _completion_brief(comp: dict[str, Any] | None) -> dict[str, Any] | None:
     return {k: comp.get(k) for k in keys if k in comp}
 
 
+def _apply_table_geometry(spec: dict[str, Any], ann: dict[str, Any], tag: str) -> dict[str, Any]:
+    tg = resolve_table_geometry(spec, ann)
+    spec["table_shape"] = tg["table_shape"]
+    spec["table_cm"] = [float(v) for v in tg["table_cm"]]
+    if tg.get("table_diameter_cm") is not None:
+        spec["table_diameter_cm"] = float(tg["table_diameter_cm"])
+    for w in tg.get("warnings") or []:
+        print(f"[{tag}] 桌面提示: {w}")
+    return tg
+
+
+def _circle_pose_brief(pose: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not pose:
+        return None
+    keys = ("valid", "calibration_type", "reason", "camera_center_cm", "reprojection_mean_px",
+            "reprojection_rmse_px", "reprojection_max_px", "roll_error_deg", "camera_in_front_of_table",
+            "ellipse_observed", "ellipse_predicted", "azimuth_deg")
+    return {k: pose.get(k) for k in keys if k in pose}
+
+
 def _ensure_rectified_top(root: str | Path, scene: str, spec: dict[str, Any], ann: dict[str, Any],
                           px_per_cm: float) -> tuple[Path, np.ndarray, np.ndarray, Path, dict[str, Any]]:
     input_dir = scene_input_dir(root, scene)
     top_path = _resolve_top_path(input_dir)
+    wdir = ensure_dir(work_dir(root, scene))
+    table_shape = spec.get("table_shape", "rect")
+    if table_shape == "circle":
+        raw_circle = ann.get("top_circle")
+        if not raw_circle:
+            raise ValueError(
+                f"圆形桌面缺少 top_circle 标注（{annotations_path(root, scene)}）。请先运行：\n"
+                f"  python -m tabletop_pipeline.annotate circle --scene {scene} --image top\n"
+                f"或 set-circle --center cx,cy --radius r / --ellipse cx,cy,ra,rb,angle / --points \"x,y;...\"。")
+        img = imread_unicode(top_path)
+        ellipse = parse_ellipse_annotation(raw_circle, (img.shape[1], img.shape[0]))
+        print(f"[top] 圆形桌面椭圆: center=({ellipse['center_px'][0]:.1f},{ellipse['center_px'][1]:.1f}) "
+              f"semi=({ellipse['semi_axes_px'][0]:.1f},{ellipse['semi_axes_px'][1]:.1f}) "
+              f"angle={ellipse['angle_deg']:.1f}°")
+        H = None
+        method = "circle_ellipse_affine"
+        top_pose: dict[str, Any] | None = None
+        az = float(ann.get("top_camera_azimuth_deg", spec.get("top_camera_azimuth_deg", 0.0)) or 0.0)
+        try:
+            top_pose = solve_circle_camera_pose(
+                top_path, raw_circle, spec["table_cm"], spec.get("camera"),
+                prefer="top", azimuth_deg=az, max_accept_px=4.0)
+            print(f"[top] 圆形桌面相机反解: valid={top_pose.get('valid')} "
+                  f"boundary mean={top_pose.get('reprojection_mean_px')} px "
+                  f"max={top_pose.get('reprojection_max_px')} px")
+            if top_pose.get("valid") and float(top_pose.get("reprojection_mean_px", 1e9)) <= 4.0:
+                H = table_homography_from_pose(top_pose)
+                method = "circle_ellipse_pose"
+            else:
+                print("[top] 提示：圆形俯拍椭圆反解误差较大，回退仿射椭圆归一化校正。")
+        except Exception as e:
+            print(f"[top] 提示：圆形俯拍位姿反解失败（{e}），回退仿射椭圆归一化校正。")
+        if H is None:
+            H = homography_ellipse_to_table(ellipse, spec["table_cm"])
+        rect, H, _M = rectify_top_image_with_H(img, H, spec["table_cm"], px_per_cm)
+        rect_path = wdir / "top_rectified.png"
+        imwrite_unicode(rect_path, rect)
+        top_comp = {
+            "table_shape": "circle",
+            "ellipse": ellipse,
+            "method": method,
+            "calibration": _circle_pose_brief(top_pose),
+            "corners_px": None,
+            "missing_index": None,
+            "boundary_mean_px": top_pose.get("reprojection_mean_px") if top_pose else None,
+            "boundary_max_px": top_pose.get("reprojection_max_px") if top_pose else None,
+        }
+        save_json(wdir / "top_homography.json", {
+            "table_shape": "circle",
+            "H_img_to_world_cm": H,
+            "table_cm": spec["table_cm"],
+            "table_diameter_cm": spec.get("table_diameter_cm", spec["table_cm"][0]),
+            "px_per_cm": px_per_cm,
+            "ellipse": ellipse,
+            "method": method,
+            "calibration": top_comp["calibration"],
+        })
+        if top_pose is not None:
+            save_json(wdir / "top_circle_calibration.json", {
+                **pose_for_output_json(top_pose),
+                "ellipse_observed": ellipse,
+            })
+        print(f"[top] 圆形桌面俯拍校正: method={method}")
+        return top_path, rect, H, rect_path, top_comp
+
     corners_raw = ann.get("top_corners")
     if not corners_raw:
         raise ValueError(
@@ -126,16 +217,18 @@ def _ensure_rectified_top(root: str | Path, scene: str, spec: dict[str, Any], an
             print(f"[top] 说明：{top_comp['note']}")
     img = imread_unicode(top_path)
     rect, H, _M = rectify_top_image(img, corners, spec["table_cm"], px_per_cm)
-    wdir = ensure_dir(work_dir(root, scene))
     rect_path = wdir / "top_rectified.png"
     imwrite_unicode(rect_path, rect)
     save_json(wdir / "top_homography.json", {
+        "table_shape": "rect",
         "H_img_to_world_cm": H, "table_cm": spec["table_cm"],
         "px_per_cm": px_per_cm, "corners_px": corners,
         "corner_completion": _completion_brief(top_comp),
     })
     if top_comp.get("missing_index") is not None:
         save_json(wdir / "top_corner_completion.json", _completion_brief(top_comp))
+    top_comp["table_shape"] = "rect"
+    top_comp["ellipse"] = None
     return top_path, rect, H, rect_path, top_comp
 
 
@@ -144,6 +237,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     scene = args.scene
     spec, spec_path = _load_spec(root, scene, args.spec)
     ann = load_annotations(root, scene)
+    _apply_table_geometry(spec, ann, "prepare")
     top_path, rect, H, rect_path, top_comp = _ensure_rectified_top(root, scene, spec, ann, args.px_per_cm)
     wdir = ensure_dir(work_dir(root, scene))
     pdir = ensure_dir(process_dir(root, scene))
@@ -163,8 +257,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     # 过程可视化
     imwrite_unicode(pdir / "01_rectified_top.jpg", resize_max(rect, 1400), quality=92)
     draw_detections(top_path, detections, pdir / "02_detections.jpg",
-                    manual_boxes=ann.get("manual_boxes"), corners_px=top_comp["corners_px"],
-                    completed_corner_indices=[top_comp["missing_index"]] if top_comp.get("missing_index") is not None else None)
+                    manual_boxes=ann.get("manual_boxes"), corners_px=top_comp.get("corners_px"),
+                    completed_corner_indices=[top_comp["missing_index"]] if top_comp.get("missing_index") is not None else None,
+                    table_circle_px=top_comp.get("ellipse") if top_comp.get("table_shape") == "circle" else None)
 
     def _brief(d):
         return {k: v for k, v in d.items() if k != "mask_polygon"} | {"has_mask": d.get("mask_polygon") is not None}
@@ -184,6 +279,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     scene = args.scene
     spec, spec_path = _load_spec(root, scene, args.spec)
     ann = load_annotations(root, scene)
+    _apply_table_geometry(spec, ann, "build")
     input_dir = scene_input_dir(root, scene)
     wdir = ensure_dir(work_dir(root, scene))
     pdir = ensure_dir(process_dir(root, scene))
@@ -199,12 +295,43 @@ def cmd_build(args: argparse.Namespace) -> int:
         print("[build] 提示：未加载到 YOLO 检测结果（work/<scene>/detections.json），仅使用人工补标/规格兜底。")
 
     # 相机位姿：先于布局求解，使 view1 单视图度量（高度/底面轮廓）可参与布局尺寸确定。
+    table_shape = spec.get("table_shape", "rect")
     view1_path = _resolve_view1_path(input_dir)
     camera_pose = None
     camera_metrics = None
     view1_comp = None
+    view1_circle_ellipse = None
     view1_metrology: dict[str, Any] = {"heights": {}, "footprints": {}, "warnings": []}
-    if view1_path is not None and ann.get("view1_corners"):
+    if table_shape == "circle":
+        if view1_path is not None and ann.get("view1_circle"):
+            try:
+                v1_size = image_size(view1_path)
+                view1_circle_ellipse = parse_ellipse_annotation(ann.get("view1_circle"), v1_size)
+                az = float(ann.get("view1_camera_azimuth_deg",
+                                   spec.get("view1_camera_azimuth_deg", 0.0)) or 0.0)
+                camera_pose = solve_circle_camera_pose(
+                    view1_path, ann.get("view1_circle"), spec["table_cm"], spec.get("camera"),
+                    eval_points=ann.get("eval_points"), prefer="oblique", azimuth_deg=az)
+                ctr = view1_circle_ellipse["center_px"]
+                sa = view1_circle_ellipse["semi_axes_px"]
+                print(f"[view1] 圆形桌面椭圆: center=({ctr[0]:.1f},{ctr[1]:.1f}) "
+                      f"semi=({sa[0]:.1f},{sa[1]:.1f}) angle={view1_circle_ellipse['angle_deg']:.1f}°")
+                cc = [float(v) for v in camera_pose.get("camera_center_cm", [0.0, 0.0, 0.0])]
+                print(f"[view1] 相机位置 (cm)=({cc[0]:.2f},{cc[1]:.2f},{cc[2]:.2f}) "
+                      f"边界重投影 mean={camera_pose.get('reprojection_mean_px', 0.0):.3f}px "
+                      f"max={camera_pose.get('reprojection_max_px', 0.0):.3f}px valid={camera_pose.get('valid')}")
+                save_json(wdir / "view1_circle_calibration.json", {
+                    **pose_for_output_json(camera_pose),
+                    "ellipse_observed": view1_circle_ellipse,
+                })
+                if not camera_pose.get("valid"):
+                    print(f"[view1] 警告：圆形桌面相机标定未通过（{camera_pose.get('reason')}），请人工核对桌沿标注/焦距。")
+            except Exception as e:
+                print(f"[build] 圆形桌面 view1 相机标定失败: {e}")
+                camera_pose = None
+        elif view1_path is not None:
+            print("[build] 提示：圆形桌面缺少 view1_circle 标注，使用默认兜底相机（不计算重投影误差）。")
+    elif view1_path is not None and ann.get("view1_corners"):
         view1_comp = _complete_corners(
             view1_path, ann.get("view1_corners"), spec["table_cm"], spec.get("camera"),
             missing_index=ann.get("view1_missing_corner"), prefer="oblique",
@@ -220,6 +347,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             ann = {**ann, "view1_corners": view1_corners}
         camera_pose = solve_camera_pose(view1_path, view1_corners, spec["table_cm"],
                                         spec.get("camera"), eval_points=ann.get("eval_points"))
+
+    if camera_pose is not None and view1_path is not None:
         save_json(wdir / "camera.json", pose_for_output_json(camera_pose))
         camera_metrics = {
             "image": view1_path.name,
@@ -230,15 +359,23 @@ def cmd_build(args: argparse.Namespace) -> int:
             "reprojection_mean_px": camera_pose["reprojection_mean_px"],
             "reprojection_rmse_px": camera_pose["reprojection_rmse_px"],
             "reprojection_max_px": camera_pose["reprojection_max_px"],
-            "corner_errors_px": camera_pose["corner_errors_px"],
-            "eval_points": camera_pose["eval_points"],
+            "corner_errors_px": camera_pose.get("corner_errors_px"),
+            "eval_points": camera_pose.get("eval_points", []),
             "eval_mean_px": camera_pose.get("eval_mean_px"),
             "eval_max_px": camera_pose.get("eval_max_px"),
             "roll_error_deg": camera_pose["roll_error_deg"],
             "camera_valid": camera_pose["valid"],
             "camera_in_front_of_table": camera_pose["camera_in_front_of_table"],
-            "view1_corner_completion": _completion_brief(view1_comp),
+            "calibration_type": camera_pose.get("calibration_type", "solvePnP_rect_corners"),
+            "view1_corner_completion": _completion_brief(view1_comp) if table_shape != "circle" else None,
         }
+        if table_shape == "circle":
+            camera_metrics.update({
+                "boundary_errors_px": camera_pose.get("boundary_errors_px"),
+                "ellipse_observed": view1_circle_ellipse or camera_pose.get("ellipse_observed"),
+                "ellipse_predicted": camera_pose.get("ellipse_predicted"),
+                "azimuth_deg": camera_pose.get("azimuth_deg", 0.0),
+            })
         save_json(pdir / "camera_metrics.json", camera_metrics)
         view1_metrology = measure_view1_objects(ann, camera_pose)
         if view1_metrology.get("heights") or view1_metrology.get("footprints"):
@@ -251,7 +388,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 print(f"[view1] 底面单应反投影 {oid}: {fp['width_cm']:.1f}×{fp['depth_cm']:.1f}cm")
         for w in view1_metrology.get("warnings", []):
             print(f"[view1] 提示: {w}")
-    else:
+    elif table_shape != "circle":
         print("[build] 提示：未找到 view1_corners，使用默认兜底相机（不计算重投影误差）。")
 
     spec_dir = spec_path.parent
@@ -274,7 +411,6 @@ def cmd_build(args: argparse.Namespace) -> int:
     out_scene = scene_output_dir(root, scene)
     view1_aspect = None
     if view1_path is not None:
-        from .camera import image_size
         w, h = image_size(view1_path)
         view1_aspect = w / float(h)
     max_faces = int(spec.get("max_faces_per_object", 12000))
@@ -296,21 +432,28 @@ def cmd_build(args: argparse.Namespace) -> int:
         imwrite_unicode(pdir / "01c_desk_texture_mask.jpg", resize_max(vis_mask, 1400), quality=90)
     draw_detections(
         top_path, detections, pdir / "02_detections.jpg",
-        manual_boxes=ann.get("manual_boxes"), corners_px=ann.get("top_corners"),
-        completed_corner_indices=[top_comp["missing_index"]] if top_comp.get("missing_index") is not None else None)
+        manual_boxes=ann.get("manual_boxes"),
+        corners_px=ann.get("top_corners") if table_shape != "circle" else None,
+        completed_corner_indices=[top_comp["missing_index"]] if top_comp.get("missing_index") is not None else None,
+        table_circle_px=top_comp.get("ellipse") if table_shape == "circle" else None)
     draw_layout_topview(layout, pdir / "03_layout_topview.png")
     if camera_pose is not None and view1_path is not None:
         v1_completed = [view1_comp["missing_index"]] if view1_comp and view1_comp.get("missing_index") is not None else None
+        v1_corners_clicked = ann.get("view1_corners") if table_shape != "circle" else None
         draw_camera_overlay(view1_path, camera_pose, layout,
                             pdir / "04_camera_reprojection.jpg",
                             table_cm=spec["table_cm"],
-                            corners_clicked_px=ann.get("view1_corners"), show_layout=False,
-                            completed_corner_indices=v1_completed)
+                            corners_clicked_px=v1_corners_clicked, show_layout=False,
+                            completed_corner_indices=v1_completed,
+                            table_shape=table_shape,
+                            table_circle_px=view1_circle_ellipse)
         draw_camera_overlay(view1_path, camera_pose, layout,
                             pdir / "05_layout_on_view1.jpg",
                             table_cm=spec["table_cm"],
-                            corners_clicked_px=ann.get("view1_corners"), show_layout=True,
-                            completed_corner_indices=v1_completed)
+                            corners_clicked_px=v1_corners_clicked, show_layout=True,
+                            completed_corner_indices=v1_completed,
+                            table_shape=table_shape,
+                            table_circle_px=view1_circle_ellipse)
         if camera_pose.get("eval_points"):
             draw_eval_points(view1_path, camera_pose, pdir / "06_eval_points.jpg")
     tex_items = [(o.get("id", ""), out_scene / o["texture"])
@@ -333,6 +476,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         "output_scene_dir": str(out_scene),
         "process_dir": str(pdir),
         "table_cm": spec["table_cm"],
+        "table_shape": table_shape,
+        "table_diameter_cm": spec.get("table_diameter_cm"),
         "objects": [
             {k: o.get(k) for k in (
                 "id", "label", "shape", "is_external", "center_xz_cm", "base_y_cm", "height_cm",
@@ -425,9 +570,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         save_json(ann_p, load_annotations(root, scene))
     sp = scene_input_dir(root, scene) / "objects_spec.json"
     if not sp.exists():
+        table_vals = [float(v) for v in args.table.split(",")]
+        table_shape = getattr(args, "table_shape", "rect") or "rect"
         spec = {
             "scene": scene,
-            "table_cm": [float(v) for v in args.table.split(",")],
+            "table_shape": table_shape,
+            "table_cm": table_vals,
             "table_height_cm": 75.0,
             "scale_reference": "桌面长宽实测或 A4 纸（21.0×29.7 cm）标定",
             "camera": {"focal_mm_35": 26.0},
@@ -442,6 +590,11 @@ def cmd_init(args: argparse.Namespace) -> int:
                  "scale_basis": "异形资产，由俯拍 2D 框长边定尺度"},
             ],
         }
+        if str(table_shape).lower() == "circle":
+            spec["table_diameter_cm"] = float(table_vals[0])
+            if len(table_vals) >= 2 and abs(table_vals[0] - table_vals[1]) > 1e-6:
+                spec["table_cm"] = [float(table_vals[0]), float(table_vals[0]),
+                                    float(table_vals[2]) if len(table_vals) >= 3 else 3.0]
         save_json(sp, spec)
     print(f"[init] 场景目录: {sdir}")
     print(f"[init] 标注文件: {ann_p}")
@@ -488,7 +641,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="初始化场景输入目录与模板文件")
     p.add_argument("--root", default=argparse.SUPPRESS)
     p.add_argument("--scene", required=True)
-    p.add_argument("--table", default="120,60,3", help="桌面长,宽,厚 cm")
+    p.add_argument("--table", default="120,60,3", help="桌面长,宽,厚 cm（圆形桌面给 直径,直径,厚 或 --table-shape circle）")
+    p.add_argument("--table-shape", choices=["rect", "circle"], default="rect", help="桌面形状（默认矩形）")
     return ap
 
 

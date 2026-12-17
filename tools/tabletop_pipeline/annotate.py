@@ -27,6 +27,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .circle_table import parse_ellipse_annotation
 from .io_utils import ensure_dir, load_json_if_exists, save_json
 from .workspace import annotations_path, default_root, scene_input_dir
 
@@ -39,6 +40,8 @@ def load_annotations(root: str | Path, scene: str) -> dict[str, Any]:
     data.setdefault("scene", scene)
     data.setdefault("top_corners", None)
     data.setdefault("view1_corners", None)
+    data.setdefault("top_circle", None)
+    data.setdefault("view1_circle", None)
     data.setdefault("manual_boxes", [])
     data.setdefault("manual_polygons", [])
     data.setdefault("object_yaw_deg", {})
@@ -167,8 +170,19 @@ def _corner_key(image: str) -> tuple[str, str]:
     raise ValueError("桌面四角只支持 top / view1 图像（文件名需以 top / view1 开头）")
 
 
+def _circle_key(image: str) -> tuple[str, str]:
+    stem = Path(image).stem.lower()
+    if stem.startswith("top"):
+        return "top_circle", "top"
+    if stem.startswith("view1"):
+        return "view1_circle", "view1"
+    raise ValueError("圆形桌面标注只支持 top / view1 图像（文件名需以 top / view1 开头）")
+
+
 CORNER_HINT_TOP = "按顺序点击桌面四角：左上(后左) → 右上(后右) → 右下(前右) → 左下(前左)"
 CORNER_HINT_VIEW1 = "按顺序点击桌面四角：远左(后左) → 远右(后右) → 近右(前右) → 近左(前左)"
+CIRCLE_HINT_TOP = "沿圆形桌沿均匀点击至少 5 点（建议 8~12 点，Enter 完成）"
+CIRCLE_HINT_VIEW1 = "沿斜视图中圆形桌沿（椭圆边界）均匀点击至少 5 点（建议 8~12 点，Enter 完成）"
 QUAD_HINT = "按顺序点击四边形四角：左上 → 右上 → 右下 → 左下"
 
 
@@ -189,6 +203,16 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--points", required=True, help='像素坐标 "x1,y1;x2,y2;x3,y3;x4,y4"（--missing 时给 3 点）')
     sp.add_argument("--missing", type=int, default=None, choices=[0, 1, 2, 3],
                     help="被遮挡角序号 0=后左 1=后右 2=前右 3=前左；将写入 null 与 <image>_missing_corner")
+
+    sp = sub.add_parser("circle", parents=[common], help="交互点击圆形桌沿（≥5 点拟合椭圆）")
+    sp.add_argument("--image", default="top", help="top 或 view1")
+
+    sp = sub.add_parser("set-circle", parents=[common], help="非交互写入圆形桌面椭圆标注")
+    sp.add_argument("--image", default="top", help="top 或 view1")
+    sp.add_argument("--center", default=None, help='圆心像素 "cx,cy"（配合 --radius 或 --ellipse）')
+    sp.add_argument("--radius", type=float, default=None, help="圆形桌面半径（像素，仅正圆俯拍）")
+    sp.add_argument("--ellipse", default=None, help='椭圆 "cx,cy,ra,rb,angle_deg"（半轴像素 + 旋转角）')
+    sp.add_argument("--points", default=None, help='桌沿像素点 "x1,y1;x2,y2;..."（≥5 点拟合椭圆）')
 
     sp = sub.add_parser("box", parents=[common], help="交互补标一个物体的 2D 框")
     sp.add_argument("--id", required=True, help="与 objects_spec.json 中 id 对应")
@@ -274,6 +298,53 @@ def main(argv: list[str] | None = None) -> int:
                 ann[key] = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
         p = save_annotations(root, scene, ann)
         print(f"已写入 {key}: {ann[key]} -> {p}")
+        return 0
+
+    if args.cmd in ("circle", "set-circle"):
+        img_path = _resolve_image(root, scene, args.image)
+        key, disp_name = _circle_key(args.image if args.image not in ("top", "view1") else args.image)
+        img_size = None
+        try:
+            probe = cv2.imdecode(np.fromfile(str(img_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if probe is not None:
+                img_size = (probe.shape[1], probe.shape[0])
+        except Exception:
+            probe = None
+        if args.cmd == "circle":
+            if probe is None:
+                probe = cv2.imdecode(np.fromfile(str(img_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            hint = CIRCLE_HINT_TOP if key == "top_circle" else CIRCLE_HINT_VIEW1
+            pts = pick_points_interactive(probe, 12, f"圆形桌面 - {disp_name}",
+                                          hint, color=(0, 255, 255), allow_more=True)
+            if pts is None:
+                print("已取消，未修改。")
+                return 1
+            raw: dict[str, Any] = {"points": [[round(float(x), 2), round(float(y), 2)] for x, y in pts]}
+        elif args.ellipse:
+            vals = [float(v) for v in args.ellipse.replace(" ", ",").split(",") if v != ""]
+            if len(vals) not in (4, 5):
+                raise ValueError('--ellipse 需要 "cx,cy,ra,rb[,angle_deg]"')
+            raw = {"center_px": [round(vals[0], 2), round(vals[1], 2)],
+                   "semi_axes_px": [abs(vals[2]), abs(vals[3])],
+                   "angle_deg": float(vals[4]) if len(vals) == 5 else 0.0}
+        elif args.center and args.radius:
+            c = [float(v) for v in args.center.replace(" ", ",").split(",") if v != ""]
+            if len(c) != 2:
+                raise ValueError('--center 需要 "cx,cy"')
+            raw = {"center_px": [round(c[0], 2), round(c[1], 2)], "radius_px": abs(float(args.radius))}
+        elif args.points:
+            pts_list = _parse_points(args.points)
+            if len(pts_list) < 3:
+                raise ValueError("--points 至少需要 3 个桌沿点（斜拍椭圆建议 >=5 点）")
+            raw = {"points": [[round(float(x), 2), round(float(y), 2)] for x, y in pts_list]}
+        else:
+            raise ValueError("set-circle 需要 --points 或 --ellipse 或 --center + --radius")
+        ell = parse_ellipse_annotation(raw, img_size)
+        ann[key] = raw
+        ann["table_shape"] = "circle"
+        p = save_annotations(root, scene, ann)
+        print(f"已写入 {key}（拟合椭圆 center={ell['center_px']}, semi={ell['semi_axes_px']}, "
+              f"angle={ell['angle_deg']:.1f}°）-> {p}")
         return 0
 
     if args.cmd in ("box", "add-box"):
@@ -380,8 +451,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "show":
         brief = {
             "scene": ann.get("scene"),
+            "table_shape": ann.get("table_shape"),
             "top_corners": ann.get("top_corners"),
             "view1_corners": ann.get("view1_corners"),
+            "top_circle": ann.get("top_circle"),
+            "view1_circle": ann.get("view1_circle"),
             "manual_boxes": ann.get("manual_boxes"),
             "manual_polygons": ann.get("manual_polygons"),
             "object_yaw_deg": ann.get("object_yaw_deg"),

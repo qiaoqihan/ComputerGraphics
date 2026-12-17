@@ -18,12 +18,15 @@ import numpy as np
 from .asset_norm import inspect_asset_dims
 from .geometry import (
     OrientedFootprint,
+    clamp_inside_circular_table,
     clamp_inside_table,
     footprint_aabb,
+    footprint_inside_circle,
     norm_angle_90,
     obb_overlap,
     wrap_angle_deg,
 )
+from .circle_table import resolve_table_geometry
 from .homography import apply_homography, bbox_to_world_footprint, polygon_to_world_footprint
 from .procedural import (
     DEFAULT_COLORS_RGB,
@@ -189,13 +192,14 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
     annotations = annotations or {}
     input_root = Path(input_root)
     spec_dir = Path(spec_dir) if spec_dir else input_root
-    table_cm = [float(v) for v in spec.get("table_cm", [120.0, 60.0, 3.0])]
-    if len(table_cm) == 2:
-        table_cm.append(3.0)
+    tg = resolve_table_geometry(spec, annotations)
+    table_shape = tg["table_shape"]
+    table_cm = [float(v) for v in tg["table_cm"]]
     W, D, T = table_cm[0], table_cm[1], table_cm[2]
+    table_diameter = float(tg["table_diameter_cm"]) if tg.get("table_diameter_cm") is not None else None
     table_height = float(spec.get("table_height_cm", 75.0))
 
-    warnings: list[str] = []
+    warnings: list[str] = list(tg.get("warnings") or [])
     view1_metrology = view1_metrology or {}
     met_heights = {_norm(k): v for k, v in (view1_metrology.get("heights") or {}).items()
                    if isinstance(v, dict) and v.get("ok")}
@@ -636,30 +640,57 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         # 1) 边界
         for e in entries:
             cx, cz = e["center_xz_cm"]
-            nx, nz, dx, dz = clamp_inside_table(
-                cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
-                W, D, margin=table_margin_cm)
+            if table_shape == "circle":
+                nx, nz, dx, dz = clamp_inside_circular_table(
+                    cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                    W, margin=table_margin_cm)
+            else:
+                nx, nz, dx, dz = clamp_inside_table(
+                    cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                    W, D, margin=table_margin_cm)
             if abs(dx) <= 1e-6 and abs(dz) <= 1e-6:
-                # 底面比桌面还大（如错误标注/视差导致），clamp_inside_table 会跳过；
-                # 至少把中心夹回桌面内部，避免物体被推到桌面外。
-                limx = max(0.0, W / 2.0 - table_margin_cm)
-                limz = max(0.0, D / 2.0 - table_margin_cm)
-                tx = min(max(cx, -limx), limx)
-                tz = min(max(cz, -limz), limz)
+                # 底面比桌面还大（如错误标注/视差导致），clamp 会跳过；
+                # 至少把中心夹回桌面可用区域内，避免物体被推到桌面外。
+                if table_shape == "circle":
+                    limr = max(0.0, W / 2.0 - table_margin_cm)
+                    dist = math.hypot(cx, cz)
+                    if dist > limr > 0:
+                        k = limr / dist
+                        tx, tz = cx * k, cz * k
+                    else:
+                        tx, tz = cx, cz
+                else:
+                    limx = max(0.0, W / 2.0 - table_margin_cm)
+                    limz = max(0.0, D / 2.0 - table_margin_cm)
+                    tx = min(max(cx, -limx), limx)
+                    tz = min(max(cz, -limz), limz)
                 if abs(tx - cx) > 1e-6 or abs(tz - cz) > 1e-6:
                     dx, dz = tx - cx, tz - cz
                     nx, nz = tx, tz
                     if _it == 0:
+                        shape_txt = "圆形桌面可用范围" if table_shape == "circle" else "桌面可用范围"
                         warnings.append(
-                            f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm 超出桌面可用范围，"
+                            f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm 超出{shape_txt}，"
                             "无法完全置于桌面内，请检查 2D 框/尺寸是否包含物体高度造成的视差")
+                elif _it == 0 and table_shape == "circle" and not footprint_inside_circle(
+                        cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                        W, table_margin_cm):
+                    warnings.append(
+                        f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm "
+                        "外接圆超出圆形桌面可用直径，无法完全置于桌面内，请检查标注 / 尺寸")
             if abs(dx) > 1e-6 or abs(dz) > 1e-6:
                 _move_with_children(e["id"], dx, dz, adjusted)
                 changed = True
         # 2) 两两碰撞（仅当竖直区间真实重叠时）
         def _inside(e: dict[str, Any], dx: float = 0.0, dz: float = 0.0) -> bool:
+            cx_ = e["center_xz_cm"][0] + dx
+            cz_ = e["center_xz_cm"][1] + dz
+            if table_shape == "circle":
+                return footprint_inside_circle(
+                    cx_, cz_, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                    W, table_margin_cm)
             x0, z0, x1, z1 = footprint_aabb(
-                e["center_xz_cm"][0] + dx, e["center_xz_cm"][1] + dz,
+                cx_, cz_,
                 e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"])
             limx = W / 2.0 - table_margin_cm + 1e-6
             limz = D / 2.0 - table_margin_cm + 1e-6
@@ -748,6 +779,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
     return {
         "scene": spec.get("scene", ""),
         "table_cm": [W, D, T],
+        "table_shape": table_shape,
+        "table_diameter_cm": table_diameter,
         "table_height_cm": table_height,
         "scale_reference": spec.get("scale_reference", ""),
         "objects": entries,

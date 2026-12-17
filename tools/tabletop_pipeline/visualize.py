@@ -9,6 +9,7 @@ import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Circle as MplCircle
 from matplotlib.patches import Polygon as MplPolygon
 from matplotlib.patches import Rectangle
 import numpy as np
@@ -31,8 +32,27 @@ def color_for_id(key: str) -> tuple[int, int, int]:
 def draw_detections(image_path: str | Path, detections: list[dict[str, Any]], out_path: str | Path,
                     manual_boxes: list[dict[str, Any]] | None = None,
                     corners_px: list | None = None,
-                    completed_corner_indices: list[int] | None = None) -> None:
+                    completed_corner_indices: list[int] | None = None,
+                    table_circle_px: dict[str, Any] | None = None) -> None:
     img = imread_unicode(image_path).copy()
+    if table_circle_px:
+        try:
+            c = table_circle_px["center_px"]
+            a, b = table_circle_px["semi_axes_px"]
+            ang = float(table_circle_px.get("angle_deg", 0.0))
+            cv2.ellipse(img, (int(round(c[0])), int(round(c[1]))),
+                        (max(1, int(round(a))), max(1, int(round(b)))), ang, 0, 360,
+                        (0, 255, 255), 2)
+            cv2.drawMarker(img, (int(round(c[0])), int(round(c[1]))), (0, 255, 255),
+                           cv2.MARKER_CROSS, 18, 2)
+            cv2.putText(img, "circle table", (int(c[0]) + 12, int(c[1]) - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4)
+            cv2.putText(img, "circle table", (int(c[0]) + 12, int(c[1]) - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        except Exception:
+            pts = table_circle_px.get("points_px")
+            if pts:
+                cv2.polylines(img, [np.asarray(pts, dtype=np.int32).reshape(-1, 2)], True, (0, 255, 255), 2)
     if corners_px is not None:
         pts = np.asarray(corners_px, dtype=np.int32).reshape(-1, 2)
         cv2.polylines(img, [pts], True, (0, 255, 255), 2)
@@ -85,9 +105,18 @@ def draw_layout_topview(layout: dict[str, Any], out_path: str | Path) -> None:
     """绘制桌面俯视布局图（X 向右，Z 向下，即俯拍视角），标注编号/尺寸/朝向。"""
     _setup_cjk_font()
     W, D = float(layout["table_cm"][0]), float(layout["table_cm"][1])
+    is_circle = str(layout.get("table_shape", "rect")).lower() == "circle"
     fig, ax = plt.subplots(figsize=(11, 6.2), dpi=150)
-    ax.add_patch(Rectangle((-W / 2, -D / 2), W, D, facecolor="#f3ead8", edgecolor="#6b4f2a", linewidth=2.2))
-    ax.text(-W / 2 + 1.5, -D / 2 + 3.5, f"桌面 {W:.0f} × {D:.0f} cm（+X →, +Z ↓）", fontsize=9, color="#6b4f2a")
+    if is_circle:
+        ax.add_patch(MplCircle((0.0, 0.0), W / 2.0, facecolor="#f3ead8",
+                               edgecolor="#6b4f2a", linewidth=2.2))
+        ax.text(-W / 2 + 2.5, -D / 2 + 4.0, f"圆形桌面 直径 {W:.0f} cm（+X →, +Z ↓）",
+                fontsize=9, color="#6b4f2a")
+    else:
+        ax.add_patch(Rectangle((-W / 2, -D / 2), W, D, facecolor="#f3ead8",
+                               edgecolor="#6b4f2a", linewidth=2.2))
+        ax.text(-W / 2 + 1.5, -D / 2 + 3.5, f"桌面 {W:.0f} × {D:.0f} cm（+X →, +Z ↓）",
+                fontsize=9, color="#6b4f2a")
     # 桌面中心十字
     ax.plot([0], [0], marker="+", color="#888888", markersize=10)
     palette = plt.get_cmap("tab10")
@@ -143,39 +172,62 @@ def _polyline_3d_box(cx: float, cz: float, w: float, d: float, yaw: float, y0: f
 def draw_camera_overlay(view1_path: str | Path, camera_pose: dict[str, Any], layout: dict[str, Any],
                         out_path: str | Path, table_cm: list[float] | None = None,
                         corners_clicked_px: list | None = None, show_layout: bool = True,
-                        completed_corner_indices: list[int] | None = None) -> None:
-    """在 view1 照片上叠加：桌面四角（点击/重投影）与各物体投影线框。"""
+                        completed_corner_indices: list[int] | None = None,
+                        table_shape: str | None = None,
+                        table_circle_px: dict[str, Any] | None = None) -> None:
+    """在 view1 照片上叠加：桌面边界（矩形四角 / 圆形桌沿）与各物体投影线框。"""
     img = imread_unicode(view1_path).copy()
     table_cm = table_cm or layout.get("table_cm", [120.0, 60.0])
     W, D = float(table_cm[0]), float(table_cm[1])
-
-    # 桌面四角投影（世界坐标顺序 X, Y, Z）
-    table_xz = np.array([[-W / 2, -D / 2], [W / 2, -D / 2], [W / 2, D / 2], [-W / 2, D / 2]])
-    table_pts = np.column_stack([table_xz[:, 0], np.zeros(4), table_xz[:, 1]])
-    proj = project_points_world(camera_pose, table_pts)
-    cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
-    for i, p in enumerate(proj):
-        cv2.drawMarker(img, (int(round(p[0])), int(round(p[1]))), (0, 255, 255),
-                       cv2.MARKER_CROSS, 18, 2)
-    if corners_clicked_px is not None:
-        cp = np.asarray(corners_clicked_px, dtype=np.float64).reshape(-1, 2)
-        for i, p in enumerate(cp):
-            is_completed = bool(completed_corner_indices and i in completed_corner_indices)
-            cv2.circle(img, (int(round(p[0])), int(round(p[1]))), 9 if is_completed else 7,
-                       (255, 0, 255) if is_completed else (0, 0, 255), 3 if is_completed else 2)
-            if is_completed:
-                cv2.putText(img, "recovered corner", (int(p[0]) + 10, int(p[1]) - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
-        # 连接点击点（红）与重投影点（黄）的误差线
-        for p_clk, p_proj in zip(cp, proj):
-            err = float(np.linalg.norm(p_clk - p_proj))
-            cv2.line(img, (int(round(p_clk[0])), int(round(p_clk[1]))),
-                     (int(round(p_proj[0])), int(round(p_proj[1]))), (0, 128, 255), 1)
-        errs = np.linalg.norm(cp - proj, axis=1)
-        cv2.putText(img, f"corner reproj mean={errs.mean():.2f}px max={errs.max():.2f}px",
-                    (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4)
-        cv2.putText(img, f"corner reproj mean={errs.mean():.2f}px max={errs.max():.2f}px",
-                    (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+    shape = str(table_shape or layout.get("table_shape", "rect")).lower()
+    if shape == "circle":
+        R = min(W, D) / 2.0
+        th = np.linspace(0.0, 2.0 * math.pi, 129)
+        table_pts = np.column_stack([R * np.cos(th), np.zeros(len(th)), R * np.sin(th)])
+        proj = project_points_world(camera_pose, table_pts)
+        cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
+        cv2.drawMarker(img, tuple(np.round(proj[0]).astype(int)), (0, 255, 255),
+                       cv2.MARKER_CROSS, 16, 2)
+        if table_circle_px:
+            c = table_circle_px.get("center_px")
+            a, b = table_circle_px.get("semi_axes_px", [0, 0])
+            if c and a and b:
+                cv2.ellipse(img, (int(round(c[0])), int(round(c[1]))),
+                            (max(1, int(round(a))), max(1, int(round(b)))),
+                            float(table_circle_px.get("angle_deg", 0.0)), 0, 360, (255, 255, 0), 1)
+        mean_e = float(camera_pose.get("reprojection_mean_px", 0.0) or 0.0)
+        max_e = float(camera_pose.get("reprojection_max_px", 0.0) or 0.0)
+        txt = f"circle boundary reproj mean={mean_e:.2f}px max={max_e:.2f}px"
+        cv2.putText(img, txt, (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 4)
+        cv2.putText(img, txt, (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
+    else:
+        # 桌面四角投影（世界坐标顺序 X, Y, Z）
+        table_xz = np.array([[-W / 2, -D / 2], [W / 2, -D / 2], [W / 2, D / 2], [-W / 2, D / 2]])
+        table_pts = np.column_stack([table_xz[:, 0], np.zeros(4), table_xz[:, 1]])
+        proj = project_points_world(camera_pose, table_pts)
+        cv2.polylines(img, [proj.astype(np.int32)], True, (0, 255, 255), 2)
+        for i, p in enumerate(proj):
+            cv2.drawMarker(img, (int(round(p[0])), int(round(p[1]))), (0, 255, 255),
+                           cv2.MARKER_CROSS, 18, 2)
+        if corners_clicked_px is not None:
+            cp = np.asarray(corners_clicked_px, dtype=np.float64).reshape(-1, 2)
+            for i, p in enumerate(cp):
+                is_completed = bool(completed_corner_indices and i in completed_corner_indices)
+                cv2.circle(img, (int(round(p[0])), int(round(p[1]))), 9 if is_completed else 7,
+                           (255, 0, 255) if is_completed else (0, 0, 255), 3 if is_completed else 2)
+                if is_completed:
+                    cv2.putText(img, "recovered corner", (int(p[0]) + 10, int(p[1]) - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+            # 连接点击点（红）与重投影点（黄）的误差线
+            for p_clk, p_proj in zip(cp, proj):
+                err = float(np.linalg.norm(p_clk - p_proj))
+                cv2.line(img, (int(round(p_clk[0])), int(round(p_clk[1]))),
+                         (int(round(p_proj[0])), int(round(p_proj[1]))), (0, 128, 255), 1)
+            errs = np.linalg.norm(cp - proj, axis=1)
+            cv2.putText(img, f"corner reproj mean={errs.mean():.2f}px max={errs.max():.2f}px",
+                        (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4)
+            cv2.putText(img, f"corner reproj mean={errs.mean():.2f}px max={errs.max():.2f}px",
+                        (16, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
 
     if show_layout:
         for obj in layout.get("objects", []):

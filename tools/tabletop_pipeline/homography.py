@@ -63,14 +63,11 @@ def rectified_pixel_to_table_plane(px: np.ndarray | list,
     return np.stack([x, z], axis=1)
 
 
-def rectify_top_image(image_bgr: np.ndarray, image_corners: np.ndarray | list,
-                      table_cm: list[float] | tuple[float, ...],
-                      px_per_cm: float = 8.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """把俯拍照片按桌面四角拉正。
-
-    返回 (rectified_bgr, H_img_to_world, M_img_to_rect)。
-    """
-    H = homography_image_to_table(image_corners, table_cm)
+def rectify_top_image_with_H(image_bgr: np.ndarray, H_img_to_world: np.ndarray,
+                             table_cm: list[float] | tuple[float, ...],
+                             px_per_cm: float = 8.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """按给定像素->桌面世界单应矩阵把俯拍照片拉正（矩形/圆形桌面共用）。"""
+    H = np.asarray(H_img_to_world, dtype=np.float64)
     W, D = float(table_cm[0]), float(table_cm[1])
     out_w, out_h = rectified_pixel_size(table_cm, px_per_cm)
     S = np.array([
@@ -83,6 +80,17 @@ def rectify_top_image(image_bgr: np.ndarray, image_corners: np.ndarray | list,
                                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
                                borderValue=(255, 255, 255))
     return rect, H, M
+
+
+def rectify_top_image(image_bgr: np.ndarray, image_corners: np.ndarray | list,
+                      table_cm: list[float] | tuple[float, ...],
+                      px_per_cm: float = 8.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """把俯拍照片按桌面四角拉正。
+
+    返回 (rectified_bgr, H_img_to_world, M_img_to_rect)。
+    """
+    H = homography_image_to_table(image_corners, table_cm)
+    return rectify_top_image_with_H(image_bgr, H, table_cm, px_per_cm)
 
 
 def oriented_rect_from_world_points(points_world: np.ndarray,

@@ -120,7 +120,7 @@ def mean_rgb_of_image(img_bgr: np.ndarray, mask: np.ndarray | None = None) -> tu
 
 def clamp_inside_table(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
                        table_w: float, table_d: float, margin: float = 0.0) -> tuple[float, float, float, float]:
-    """把 AABB 夹到桌面范围（考虑 margin），返回 (cx, cz, dx, dz) 调整量。"""
+    """把 AABB 夹到矩形桌面范围（考虑 margin），返回 (cx, cz, dx, dz) 调整量。"""
     min_x, min_z, max_x, max_z = footprint_aabb(cx, cz, width, depth, yaw_deg)
     hx_lim = table_w / 2.0 - margin
     hz_lim = table_d / 2.0 - margin
@@ -136,6 +136,46 @@ def clamp_inside_table(cx: float, cz: float, width: float, depth: float, yaw_deg
         elif max_z > hz_lim:
             dz = hz_lim - max_z
     return cx + dx, cz + dz, dx, dz
+
+
+def footprint_inside_circle(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
+                            table_diameter: float, margin: float = 0.0) -> bool:
+    """有向矩形底面（4 个角点）是否全部位于圆形桌面内（考虑 margin）。"""
+    r_eff = float(table_diameter) / 2.0 - float(margin)
+    if r_eff <= 0.0:
+        return False
+    pts = footprint_corners_world(cx, cz, width, depth, yaw_deg)
+    return bool(np.all(np.hypot(pts[:, 0], pts[:, 1]) <= r_eff + 1e-6))
+
+
+def clamp_inside_circular_table(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
+                                table_diameter: float, margin: float = 0.0) -> tuple[float, float, float, float]:
+    """把有向矩形底面夹入圆形桌面（考虑 margin），返回 (cx, cz, dx, dz)。
+
+    约束为每个底面角点满足 ||c + o_i|| <= R_eff，是凸集投影问题；采用循环投影
+    （POCS）逐角点把中心向桌内推，迭代收敛后四角全部在圆内。若物体外接圆直径
+    超过桌面可用直径（任何位置都放不下），则跳过并返回零调整，由调用方处理。
+    """
+    r_eff = max(0.0, float(table_diameter) / 2.0 - float(margin))
+    if r_eff <= 0.0:
+        return cx, cz, 0.0, 0.0
+    if 0.5 * math.hypot(width, depth) > r_eff + 1e-6:
+        return cx, cz, 0.0, 0.0
+    offs = footprint_corners_world(0.0, 0.0, width, depth, yaw_deg)
+    x, z = float(cx), float(cz)
+    for _ in range(160):
+        moved = False
+        for ox, oz in offs:
+            qx, qz = x + float(ox), z + float(oz)
+            d = math.hypot(qx, qz)
+            if d > r_eff + 1e-9:
+                k = (d - r_eff) / d
+                x -= qx * k
+                z -= qz * k
+                moved = True
+        if not moved:
+            break
+    return x, z, x - cx, z - cz
 
 
 def aabb_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float],

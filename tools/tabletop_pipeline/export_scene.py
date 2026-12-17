@@ -14,6 +14,7 @@ from .geometry import OrientedFootprint, yaw_to_quaternion
 from .io_utils import ensure_dir, imread_unicode, imwrite_unicode, save_json
 from .obj_writer import write_mtl, write_obj_corners
 from .procedural import DEFAULT_COLORS_RGB, build_object, infer_shape
+from .circle_table import resolve_table_geometry
 from .textures import crop_oriented_top_texture, crop_quad_texture, mean_rgb_bgr01
 
 MAX_FACES_DEFAULT = 12000
@@ -178,6 +179,12 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     table_cm = [float(v) for v in table_cm]
     if len(table_cm) == 2:
         table_cm.append(3.0)
+    tg = resolve_table_geometry(
+        {**spec, "table_cm": table_cm, "table_shape": layout.get("table_shape", spec.get("table_shape", "rect"))},
+        annotations,
+    )
+    table_shape = tg["table_shape"]
+    table_cm = [float(v) for v in tg["table_cm"]]
     W, D, T = table_cm
     table_height = float(layout.get("table_height_cm", spec.get("table_height_cm", 75.0)))
 
@@ -212,8 +219,16 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     desk_tex = desk_texture_bgr if desk_texture_bgr is not None else rect_top_bgr
     if desk_tex is None:
         desk_tex = None  # build_object 会用程序化木纹
-    desk = build_object("desk", {"width": W, "depth": D, "thickness": T, "height": table_height},
-                        textures={"top": desk_tex}, style={"leg_size_cm": spec.get("desk_leg_size_cm", 5.0)},
+    desk_style = {
+        "leg_size_cm": spec.get("desk_leg_size_cm", 5.0),
+        "table_shape": table_shape,
+        "leg_style": spec.get("desk_leg_style", "pedestal" if table_shape == "circle" else "legs"),
+        "desk_segments": spec.get("desk_segments", 96),
+    }
+    desk = build_object("desk",
+                        {"width": W, "depth": D, "thickness": T, "height": table_height,
+                         "table_shape": table_shape},
+                        textures={"top": desk_tex}, style=desk_style,
                         label="desk")
     desk_name = "desk"
     desk_stem = "00_desk"
@@ -377,6 +392,8 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
         "camera": cam,
         "lights": lights,
         "table_cm": table_cm,
+        "table_shape": table_shape,
+        "table_diameter_cm": tg.get("table_diameter_cm"),
         "total_objects": len(build_objects),
         "total_faces": total_faces,
         "objects": build_objects,

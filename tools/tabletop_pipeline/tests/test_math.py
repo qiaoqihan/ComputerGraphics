@@ -1200,5 +1200,168 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertEqual(ent["footprint_source"], "view1_base_polygon")
 
 
+class TestCircleTable(unittest.TestCase):
+    def _project_circle(self, K, C, T, diameter=120.0, n=64):
+        from tabletop_pipeline.circle_table import look_rotation_world_to_cam, table_circle_boundary_world
+        R_wc = look_rotation_world_to_cam(np.asarray(C, float), np.asarray(T, float))
+        t = -R_wc @ np.asarray(C, float)
+        xz = table_circle_boundary_world(diameter, n)
+        P = np.column_stack([xz[:, 0], np.zeros(len(xz)), xz[:, 1]])
+        cam = (R_wc @ P.T).T + t
+        uv = np.column_stack([K[0, 0] * cam[:, 0] / cam[:, 2] + K[0, 2],
+                              K[1, 1] * cam[:, 1] / cam[:, 2] + K[1, 2]])
+        return uv, R_wc, t
+
+    def test_circle_ellipse_fit_pose_and_homography(self):
+        from tabletop_pipeline.circle_table import (
+            ellipse_signed_distance, homography_ellipse_to_table,
+            parse_ellipse_annotation, solve_circle_pose_from_ellipse,
+        )
+        from tabletop_pipeline.metrology import table_homography_from_pose
+        K = np.array([[1250.0, 0.0, 800.0], [0.0, 1250.0, 600.0], [0.0, 0.0, 1.0]])
+        size = (1600, 1200)
+        C = np.array([20.0, 90.0, 130.0])
+        T = np.array([20.0, 0.0, 0.0])
+        uv, R_wc, t = self._project_circle(K, C, T)
+        ell = parse_ellipse_annotation({"points": uv.tolist()}, size)
+        self.assertEqual(len(ell["semi_axes_px"]), 2)
+        self.assertLess(float(np.abs(ellipse_signed_distance(uv, ell)).max()), 0.05)
+
+        pose = solve_circle_pose_from_ellipse(ell, [120.0, 120.0, 3.0], K, size, prefer="oblique")
+        self.assertTrue(pose["valid"], pose.get("reason"))
+        self.assertEqual(pose["calibration_type"], "circle_ellipse_roll0")
+        self.assertLess(float(pose["reprojection_mean_px"]), 0.1)
+        C_rec = np.asarray(pose["camera_center_cm"], dtype=float)
+        self.assertLess(float(np.linalg.norm(C_rec - C)), 0.25)
+
+        # 位姿单应将圆周映射回半径 60cm，且圆内一点也保持透视正确
+        H_pose = table_homography_from_pose(pose)
+        import cv2
+        back = cv2.perspectiveTransform(uv.reshape(-1, 1, 2), H_pose).reshape(-1, 2)
+        radii = np.hypot(back[:, 0], back[:, 1])
+        self.assertLess(float(np.abs(radii - 60.0).max()), 0.05)
+        interior = np.array([25.0, 0.0, 15.0])
+        cam = R_wc @ interior + t
+        p_uv = np.array([K[0, 0] * cam[0] / cam[2] + K[0, 2],
+                         K[1, 1] * cam[1] / cam[2] + K[1, 2]])
+        b_pose = cv2.perspectiveTransform(p_uv.reshape(-1, 1, 2), H_pose).reshape(2)
+        self.assertLess(float(np.abs(b_pose - np.array([25.0, 15.0])).max()), 0.05)
+
+        # 仿射椭圆归一化只保证圆周正确，内部点有透视误差（说明需要位姿单应）
+        H_aff = homography_ellipse_to_table(ell, [120.0, 120.0, 3.0])
+        b_aff = cv2.perspectiveTransform(p_uv.reshape(-1, 1, 2), H_aff).reshape(2)
+        aff_err = float(np.abs(b_aff - np.array([25.0, 15.0])).max())
+        pose_err = float(np.abs(b_pose - np.array([25.0, 15.0])).max())
+        self.assertGreater(aff_err, 0.3)
+        self.assertLess(pose_err, aff_err)
+
+        # 方位角规范：绕桌心旋转 30° 后边界重投影仍一致
+        pose_az = solve_circle_pose_from_ellipse(ell, [120.0, 120.0, 3.0], K, size,
+                                                 prefer="oblique", azimuth_deg=30.0)
+        self.assertTrue(pose_az["valid"])
+        self.assertLess(float(pose_az["reprojection_mean_px"]), 0.1)
+        ang = math.radians(30.0)
+        C_rot = np.array([math.cos(ang) * C[0] + math.sin(ang) * C[2], C[1],
+                          -math.sin(ang) * C[0] + math.cos(ang) * C[2]])
+        self.assertLess(float(np.linalg.norm(np.asarray(pose_az["camera_center_cm"]) - C_rot)), 0.25)
+
+    def test_circle_top_pose_rectifies_perspective(self):
+        from tabletop_pipeline.circle_table import parse_ellipse_annotation, solve_circle_pose_from_ellipse
+        from tabletop_pipeline.metrology import table_homography_from_pose
+        K = np.array([[1250.0, 0.0, 800.0], [0.0, 1250.0, 600.0], [0.0, 0.0, 1.0]])
+        size = (1600, 1200)
+        # 略倾斜俯拍：透视会让圆桌内部点偏离仿射近似
+        C = np.array([10.0, 165.0, 32.0])
+        T = np.array([10.0, 0.0, 0.0])
+        uv, R_wc, t = self._project_circle(K, C, T, n=80)
+        ell = parse_ellipse_annotation({"points": uv.tolist()}, size)
+        pose = solve_circle_pose_from_ellipse(ell, [120.0, 120.0, 3.0], K, size, prefer="top")
+        self.assertTrue(pose["valid"], pose.get("reason"))
+        self.assertLess(float(pose["reprojection_mean_px"]), 0.05)
+        H = table_homography_from_pose(pose)
+        import cv2
+        interior = np.array([-22.0, 0.0, 18.0])
+        cam = R_wc @ interior + t
+        p_uv = np.array([K[0, 0] * cam[0] / cam[2] + K[0, 2],
+                         K[1, 1] * cam[1] / cam[2] + K[1, 2]])
+        back = cv2.perspectiveTransform(p_uv.reshape(-1, 1, 2), H).reshape(2)
+        self.assertLess(float(np.abs(back - interior[[0, 2]]).max()), 0.05)
+
+    def test_circle_layout_texture_mask_and_round_desk_mesh(self):
+        from tabletop_pipeline.circle_table import resolve_table_geometry
+        from tabletop_pipeline.geometry import footprint_inside_circle
+        from tabletop_pipeline.layout import solve_layout
+        from tabletop_pipeline.procedural import build_object
+        from tabletop_pipeline.textures import _table_disk_mask, synthesize_clean_tabletop
+
+        tg = resolve_table_geometry({"table_shape": "circle", "table_cm": [130, 130, 3]})
+        self.assertEqual(tg["table_shape"], "circle")
+        self.assertEqual(tg["table_diameter_cm"], 130.0)
+        self.assertEqual(tg["table_cm"], [130.0, 130.0, 3.0])
+        tg2 = resolve_table_geometry({"table_shape": "circle", "table_cm": [130, 90, 3]})
+        self.assertEqual(tg2["table_cm"], [130.0, 130.0, 3.0])
+        self.assertTrue(tg2["warnings"])
+
+        # 布局：圆形桌面边界按 4 角是否都在圆内夹取，不能使用矩形角落
+        W = D = 100.0
+        s = 8.0
+        H = np.array([[1.0 / s, 0.0, -W / 2.0], [0.0, 1.0 / s, -D / 2.0], [0.0, 0.0, 1.0]])
+        # 物体 10x10 放在 (46,0)，最大角 (51,5) 半径 51.2 > R-margin 49.6
+        bbox = [(46 - 5 + W / 2) * s, (0 - 5 + D / 2) * s,
+                (46 + 5 + W / 2) * s, (0 + 5 + D / 2) * s]
+        spec = {
+            "scene": "t", "table_shape": "circle", "table_cm": [100.0, 100.0, 3.0],
+            "objects": [{"id": "box1", "label": "box", "source": "procedural", "shape": "box",
+                         "height_cm": 8.0}],
+        }
+        ann = {"manual_boxes": [{"id": "box1", "label": "box", "bbox": bbox, "yaw_deg": 0.0}]}
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".", max_iters=20)
+        self.assertEqual(layout["table_shape"], "circle")
+        self.assertEqual(layout["table_cm"], [100.0, 100.0, 3.0])
+        ent = layout["objects"][0]
+        cx, cz = ent["center_xz_cm"]
+        self.assertLess(cx, 46.0)
+        self.assertTrue(footprint_inside_circle(
+            cx, cz, ent["collision_width_cm"], ent["collision_depth_cm"], ent["yaw_deg"],
+            100.0, 0.35))
+        # 圆形桌面边界警告不出现（物体可放入）
+        self.assertEqual(layout["collisions_remaining"], [])
+
+        # 圆形桌面的纹理清理：圆外白底不进入颜色补充与干净木纹样本
+        rect_bgr = np.full((400, 400, 3), (150, 170, 200), dtype=np.uint8)
+        rect_bgr[170:230, 170:230] = (30, 30, 40)  # 中央深色物体
+        disk = _table_disk_mask(layout, [100.0, 100.0, 3.0], 400, 400, 4.0)
+        self.assertIsNotNone(disk)
+        self.assertFalse(bool(disk[0, 0]))
+        self.assertTrue(bool(disk[200, 200]))
+        cleaned, mask, info = synthesize_clean_tabletop(
+            rect_bgr, layout, ann, [], H, [100.0, 100.0, 3.0], 4.0)
+        self.assertEqual(info.get("table_shape"), "circle")
+        self.assertFalse(bool((mask[~disk] > 0).any()))
+        self.assertEqual(cleaned.shape, rect_bgr.shape)
+
+        # 圆形程序化桌体：圆盘桌面 + 中柱底座 / 四腿两种结构、包围盒与 UV
+        top_tex = np.full((256, 256, 3), 128, dtype=np.uint8)
+        for leg_style in ("pedestal", "legs"):
+            res = build_object(
+                "desk",
+                {"width": 120.0, "depth": 120.0, "thickness": 3.0, "height": 75.0,
+                 "table_shape": "circle"},
+                textures={"top": top_tex},
+                style={"table_shape": "circle", "leg_style": leg_style},
+                label="desk",
+            )
+            mesh = res["mesh"]
+            verts = np.asarray(mesh.verts, dtype=float)
+            self.assertGreater(mesh.num_faces, 400)
+            self.assertAlmostEqual(float(verts[:, 1].max()), 0.0, places=5)
+            self.assertAlmostEqual(float(verts[:, 1].min()), -75.0, places=5)
+            radii = np.hypot(verts[:, 0], verts[:, 2])
+            self.assertLessEqual(float(radii.max()), 60.01)
+            # 不存在矩形桌角（|x|≈60 且 |z|≈60）顶点
+            self.assertFalse(bool(np.any((np.abs(verts[:, 0]) > 55) & (np.abs(verts[:, 2]) > 55))))
+            self.assertEqual(res["atlas"].ndim, 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

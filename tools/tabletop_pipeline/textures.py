@@ -337,6 +337,19 @@ def _largest_clean_rectangle(clean: np.ndarray) -> tuple[int, int, int, int]:
     return best
 
 
+def _table_disk_mask(layout: dict | None, table_cm: list[float], H: int, Wp: int,
+                     px_per_cm: float, inset_cm: float = 0.0) -> np.ndarray | None:
+    """圆形桌面在俯视校正图中的有效圆盘掩膜；矩形桌面返回 None。"""
+    if not layout or str(layout.get("table_shape", "rect")).lower() != "circle":
+        return None
+    W, D = float(table_cm[0]), float(table_cm[1])
+    r_px = max(0.0, min(W, D) / 2.0 - float(inset_cm)) * float(px_per_cm)
+    cx = W / 2.0 * float(px_per_cm)
+    cy = D / 2.0 * float(px_per_cm)
+    yy, xx = np.ogrid[:H, :Wp]
+    return ((xx - cx) ** 2 + (yy - cy) ** 2) <= r_px ** 2
+
+
 def build_tabletop_cleanup_mask(rect_bgr: np.ndarray, layout: dict | None,
                                 annotations: dict | None, detections: list[dict] | None,
                                 H_img_to_world: np.ndarray | None, table_cm: list[float],
@@ -400,12 +413,20 @@ def build_tabletop_cleanup_mask(rect_bgr: np.ndarray, layout: dict | None,
     # 会把整张桌面判成前景，此时只依赖检测/人工框/布局足迹的几何掩膜。
     hsv = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2HSV)
     sat, val = hsv[..., 1], hsv[..., 2]
-    sat_med = float(np.median(sat))
-    val_med = float(np.median(val))
+    disk_mask = _table_disk_mask(layout, table_cm, H, Wp, px_per_cm)
+    if disk_mask is not None:
+        # 圆形桌面：校正图四角是拉正后留下的白底，不能参与颜色统计/颜色补充
+        sat_med = float(np.median(sat[disk_mask]))
+        val_med = float(np.median(val[disk_mask]))
+    else:
+        sat_med = float(np.median(sat))
+        val_med = float(np.median(val))
     if sat_med <= 90.0:
         sat_thr = float(np.clip(sat_med + 45.0, 65.0, 120.0))
         val_thr = float(np.clip(val_med - 95.0, 50.0, 130.0))
         color_fg = ((sat > sat_thr) | (val < val_thr)).astype(np.uint8) * 255
+        if disk_mask is not None:
+            color_fg[~disk_mask] = 0
         min_area = max(30, int(round(80.0 * (px_per_cm / 8.0) ** 2)))
         n, labels, stats, _ = cv2.connectedComponentsWithStats(color_fg, 8)
         clean_fg = np.zeros_like(color_fg)
@@ -418,6 +439,8 @@ def build_tabletop_cleanup_mask(rect_bgr: np.ndarray, layout: dict | None,
     k_dil = max(3, int(round(1.6 * px_per_cm)) | 1)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k_close, k_close), np.uint8))
     mask = cv2.dilate(mask, np.ones((k_dil, k_dil), np.uint8), iterations=1)
+    if disk_mask is not None:
+        mask[~disk_mask] = 0
     return mask
 
 
@@ -646,11 +669,26 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
     H, Wp = rect_bgr.shape[:2]
     mask = build_tabletop_cleanup_mask(rect_bgr, layout, annotations, detections,
                                        H_img_to_world, table_cm, px_per_cm)
-    info: dict = {"used": False, "mask_coverage": float((mask > 0).mean()) if mask.size else 0.0}
+    disk_mask = _table_disk_mask(layout, table_cm, H, Wp, px_per_cm)
+    disk_area = int(disk_mask.sum()) if disk_mask is not None else mask.size
+    info: dict = {
+        "used": False,
+        "table_shape": "circle" if disk_mask is not None else "rect",
+        "mask_coverage": float((mask > 0).sum() / max(disk_area, 1)),
+    }
+    if disk_mask is not None:
+        mask[~disk_mask] = 0
     if not mask.any():
         return rect_bgr, mask, info
 
     clean = (mask == 0).astype(np.uint8)
+    if disk_mask is not None:
+        # 圆形桌面：只从圆盘内部取干净木纹，并沿圆周剔除一圈边缘避免白底混色
+        clean[~disk_mask] = 0
+        circ_margin = max(2, int(round(0.35 * px_per_cm)))
+        if circ_margin > 0:
+            clean = cv2.erode(clean, cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * circ_margin + 1, 2 * circ_margin + 1)), iterations=1)
     edge = max(2, int(round(0.5 * px_per_cm)))
     clean[:edge, :] = 0
     clean[-edge:, :] = 0
@@ -696,7 +734,7 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
     # ---- 2. 低频木色/照明：稳健多项式曲面（Huber 迭代重加权） ----
     blur_sigma = 4.4 * px_per_cm
     guide = cv2.GaussianBlur(imgf, (0, 0), blur_sigma)
-    valid = mask == 0
+    valid = clean > 0
     ys, xs = np.nonzero(valid)
     stride = max(1, len(xs) // 60000)
     ys_s, xs_s = ys[::stride], xs[::stride]

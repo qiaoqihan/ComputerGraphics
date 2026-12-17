@@ -1017,6 +1017,85 @@ def add_disk(mesh: ProcMesh, cx: float, cz: float, radius: float, y: float,
             mesh.faces.append((c, ring[i0], ring[i1]))
 
 
+def add_textured_disk_top(mesh: ProcMesh, cx: float, cz: float, radius: float, y: float,
+                          uv_rect: tuple[float, float, float, float], full_radius: float,
+                          segments: int = 96) -> None:
+    """圆桌顶面纹理圆盘：按俯拍世界平面投影铺 UV（u 沿 +X，v 沿 +Z），法线 +Y。"""
+    u0, v0, u1, v1 = uv_rect
+    fr = max(float(full_radius), 1e-6)
+
+    def plan_uv(px: float, pz: float) -> tuple[float, float]:
+        return (u0 + (px + fr) / (2.0 * fr) * (u1 - u0),
+                v0 + (pz + fr) / (2.0 * fr) * (v1 - v0))
+
+    c_uv = plan_uv(cx, cz)
+    c_idx = mesh.add_vertex((cx, y, cz), c_uv)
+    ring: list[int] = []
+    for i in range(segments):
+        th = 2.0 * math.pi * i / segments
+        px = cx + radius * math.cos(th)
+        pz = cz + radius * math.sin(th)
+        ring.append(mesh.add_vertex((px, y, pz), plan_uv(px, pz)))
+    for i in range(segments):
+        i0, i1 = i, (i + 1) % segments
+        mesh.faces.append((c_idx, ring[i1], ring[i0]))  # 从 +Y 看逆时针 -> 法线 +Y
+
+
+def _add_round_desk(shape_style: dict[str, Any], dims: dict[str, Any], top_img: np.ndarray,
+                    mesh_kd: tuple[float, float, float]) -> dict[str, Any]:
+    """圆形桌面：倒角圆盘桌面 + 中柱圆盘底座（或四腿）+ 俯拍贴图圆面。"""
+    D = float(dims["width"])
+    R = D / 2.0
+    T = float(dims.get("thickness", 3.0))
+    H = float(dims.get("height", 75.0))
+    bevel = min(float(shape_style.get("bevel_cm", 0.5)), 0.35 * T, 0.05 * R)
+    bevel = max(0.05, bevel)
+    seg = max(48, int(shape_style.get("desk_segments", 96)))
+    top_h = 1024
+    top_w = 1024
+    atlas = Atlas(top_w + 256, top_h)
+    top_rect = atlas.place(top_img, (0, 0, top_w, top_h))
+    side_rect = atlas.solid(mesh_kd, (top_w, 0, top_w + 256, top_h))
+    mesh = ProcMesh()
+    # 顶面圆盘：内缩 bevel，外沿圆角倒角与柱面共享环顶点 -> 轮廓平滑高光
+    add_textured_disk_top(mesh, 0.0, 0.0, R - bevel, 0.0, top_rect, full_radius=R, segments=seg)
+    profile = [
+        (R - bevel, -T),
+        (R - 0.18 * bevel, -T + 0.30 * bevel),
+        (R, -T + 0.75 * bevel),
+        (R, -0.75 * bevel),
+        (R - 0.18 * bevel, -0.30 * bevel),
+        (R - bevel, 0.0),
+    ]
+    add_lathe(mesh, 0.0, 0.0, profile, segments=seg, uv_rect=side_rect)
+    # 底面圆盘（朝 -Y，硬边封口）
+    uvc = ((side_rect[0] + side_rect[2]) * 0.5, (side_rect[1] + side_rect[3]) * 0.5)
+    add_disk(mesh, 0.0, 0.0, R - bevel, -T, segments=seg, uv_center=uvc, up=False)
+
+    leg_style = str(shape_style.get("leg_style", shape_style.get("table_leg_style", "pedestal"))).lower()
+    if leg_style in ("legs", "four_legs", "4legs"):
+        leg_r = max(1.6, min(2.8, 0.030 * D))
+        leg_ring = 0.60 * R
+        for k in range(4):
+            ang = math.pi * 0.25 + k * math.pi * 0.5
+            lx, lz = leg_ring * math.cos(ang), leg_ring * math.sin(ang)
+            add_cylinder(mesh, lx, -H, lz, leg_r, H - T, segments=20, uv_rect=side_rect)
+    else:
+        # 单柱中脚 + 圆盘底座（常见圆形餐桌/会议桌结构）
+        col_r = max(2.8, min(0.16 * R, 0.055 * D))
+        foot_t = min(3.2, max(1.8, 0.35 * max(H - T, 1.0)))
+        foot_r = min(0.56 * R, max(10.0, 0.30 * D))
+        add_cylinder(mesh, 0.0, -H, 0.0, foot_r, foot_t, segments=max(48, seg // 2), uv_rect=side_rect)
+        col_h = max(1.0, H - T - foot_t)
+        add_cylinder(mesh, 0.0, -T - col_h, 0.0, col_r, col_h, segments=32, uv_rect=side_rect)
+        # 柱顶/柱脚小圆环过渡（细圆台），让桌面下方有真实承托
+        add_cylinder(mesh, 0.0, -T - 2.2, 0.0, col_r * 1.65, 2.2, segments=32, uv_rect=side_rect)
+        add_cylinder(mesh, 0.0, -H + foot_t, 0.0, col_r * 1.45, 1.6, segments=32, uv_rect=side_rect)
+    return {"mesh": mesh, "atlas": atlas.img,
+            "kd": shape_style.get("color", (0.55, 0.42, 0.30)),
+            "ks": float(shape_style.get("ks", 0.06)), "ns": float(shape_style.get("ns", 12.0))}
+
+
 def add_leaf(mesh: ProcMesh, origin: tuple[float, float, float], dir_x: float, dir_z: float,
              reach_x: float, reach_z: float, peak_y: float, width: float,
              uv_rect: tuple[float, float, float, float], rows: int = 7, cols: int = 3,
@@ -1465,6 +1544,12 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
             top_img = make_default_texture("desk", (1024, 512))
         mean_rgb = mean_rgb_bgr01(top_img)
         wood_rgb = tuple(c * 0.70 for c in mean_rgb)
+        shape_tag = str(dims.get("table_shape", style.get("table_shape", ""))).strip().lower()
+        if shape_tag in ("circle", "round", "circular", "disk", "disc"):
+            D = W  # 圆形桌面统一用直径（W=D）
+            round_style = dict(style)
+            round_style.setdefault("color", mean_rgb)
+            return _add_round_desk(round_style, dims, top_img, wood_rgb)
         top_h = 1024
         top_w = int(round(top_h * (W / max(D, 1e-6))))
         atlas = Atlas(top_w + 256, top_h)
