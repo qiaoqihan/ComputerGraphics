@@ -240,8 +240,8 @@ class TestLayout(unittest.TestCase):
         plant = objs["plant"]
         self.assertAlmostEqual(plant["width_cm"], 21.0, delta=0.2)
         self.assertAlmostEqual(plant["depth_cm"], 18.0, delta=0.2)
-        self.assertAlmostEqual(plant["collision_width_cm"], 10.8, delta=0.2)
-        self.assertAlmostEqual(plant["collision_depth_cm"], 10.8, delta=0.2)
+        self.assertAlmostEqual(plant["collision_width_cm"], 10.08, delta=0.2)
+        self.assertAlmostEqual(plant["collision_depth_cm"], 10.08, delta=0.2)
         # 边界夹取只要求花盆底座在桌内，允许叶片略微探出
         x0, _, x1, _ = footprint_aabb(plant["center_xz_cm"][0], plant["center_xz_cm"][1],
                                       plant["collision_width_cm"], plant["collision_depth_cm"],
@@ -327,6 +327,32 @@ class TestLayout(unittest.TestCase):
         self.assertGreater(m["iou_after"], m["iou_before"] + 0.004)
         self.assertLess(abs(m["yaw_after"] - true_yaw), abs(m["yaw_before"] - true_yaw))
         self.assertLessEqual(abs(m["yaw_after"] - true_yaw), 2.5)
+
+    def test_monitor_and_plant_base_collision_footprint(self):
+        """显示器/盆栽的碰撞足迹只取底座，避免竖直物体俯视框被视差拉大。"""
+        from tabletop_pipeline.layout import solve_layout
+
+        H = self._identity_corners_H()
+        spec = self._base_spec([
+            {"id": "monitor", "label": "monitor", "shape": "monitor", "height_cm": 34.0},
+            {"id": "plant", "label": "plant", "shape": "plant", "height_cm": 16.0},
+        ])
+        ann = {
+            "manual_boxes": [
+                {"id": "monitor", "label": "monitor",
+                 "bbox": self._world_bbox_px(10.0, -10.0, 22.4, 22.2, 0.0), "yaw_deg": 0.0},
+                {"id": "plant", "label": "plant",
+                 "bbox": self._world_bbox_px(-40.0, 10.0, 20.4, 18.1, 0.0), "yaw_deg": 0.0},
+            ]
+        }
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".")
+        objs = {o["id"]: o for o in layout["objects"]}
+        monitor, plant = objs["monitor"], objs["plant"]
+        self.assertLess(monitor["collision_width_cm"], monitor["width_cm"])
+        self.assertLess(monitor["collision_depth_cm"], monitor["depth_cm"])
+        self.assertGreater(monitor["collision_width_cm"], 2.0)
+        self.assertAlmostEqual(plant["collision_width_cm"], plant["collision_depth_cm"], delta=1e-6)
+        self.assertAlmostEqual(plant["collision_width_cm"], 0.56 * 18.1, delta=0.1)
 
     def test_collision_push_and_boundary_clamp(self):
         from tabletop_pipeline.layout import solve_layout

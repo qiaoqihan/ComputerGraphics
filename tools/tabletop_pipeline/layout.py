@@ -537,10 +537,23 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             except Exception:
                 render_fit_info = None
 
-        # 碰撞/边界使用的有效底座足迹：盆栽叶片可自然探出，只按花盆底座（约 0.60×最小叶展）参与碰撞与贴边
+        # 碰撞/边界使用的有效底座足迹：
+        # - 盆栽叶片可自然探出，只按花盆底座（与程序化花盆半径一致）参与碰撞与贴边；
+        # - 显示器屏幕近乎竖直，俯视框常被屏幕/支架视差拉大，碰撞几何只采用底座/支架尺寸。
         if not external and shape == "plant":
-            pot_d = max(2.0, 0.60 * min(fp.width, fp.depth))
+            pot_d = max(2.0, 0.56 * min(fp.width, fp.depth))
             collision_w, collision_d = pot_d, pot_d
+        elif not external and shape == "monitor":
+            aspect = float(proc_dims.get("screen_aspect", 16.0 / 9.0))
+            tilt = math.radians(float(proc_dims.get("screen_tilt_deg", 6.0)))
+            base_h = min(1.5, max(0.7, 0.06 * height_cm))
+            panel_bottom = base_h + max(1.2, 0.12 * height_cm)
+            panel_h = max(1.0, (height_cm - panel_bottom) / max(math.cos(tilt), 0.2))
+            sw = proc_dims.get("screen_width_cm")
+            if sw is None:
+                sw = max(0.55 * panel_h, min(2.8 * panel_h, panel_h * aspect))
+            collision_w = max(2.0, min(fp.width * 0.90, 0.56 * sw))
+            collision_d = max(2.0, min(fp.depth * 0.88, 0.46 * sw))
         else:
             collision_w, collision_d = fp.width, fp.depth
 

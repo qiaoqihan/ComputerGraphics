@@ -140,6 +140,8 @@ def validate_scene_dir(scene_dir: str | Path, layout: dict[str, Any] | None = No
             for k, ln in (("center", 3), ("scaling", 3), ("rotation", 4)):
                 if k not in oinfo or len(oinfo[k]) != ln:
                     errors.append(f"{fname}:{mesh_name} 的 {k} 字段缺失或长度不为 {ln}")
+                elif not all(np.isfinite(float(v)) for v in oinfo[k]):
+                    errors.append(f"{fname}:{mesh_name} 的 {k} 含 NaN/Inf")
             rot = oinfo.get("rotation")
             if rot is not None and len(rot) == 4:
                 nq = math.sqrt(sum(float(v) ** 2 for v in rot))
