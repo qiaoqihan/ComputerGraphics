@@ -575,6 +575,63 @@ class TestAssetAndValidate(unittest.TestCase):
         # 边缘仍保持木色亮度，不会被深色物体污染
         self.assertGreater(float(cleaned[8, 8, 0]), 120.0)
 
+    def test_desk_texture_image_quilting_and_plank_seams(self):
+        """桌面木纹 Image Quilting：重叠块最小误差边界拼接，并连续重建横向拼板缝。"""
+        from tabletop_pipeline.textures import (
+            _min_cut_vertical,
+            synthesize_clean_tabletop,
+        )
+
+        # 1) 最小误差边界：低误差谷在对角线时应沿谷切割
+        yy, xx = np.mgrid[0:40, 0:24].astype(np.float64)
+        err = 0.05 + np.abs(xx - (yy * 0.5 + 2.0))
+        seam = _min_cut_vertical(err)
+        self.assertEqual(len(seam), 40)
+        self.assertLessEqual(int(np.max(np.abs(np.diff(seam)))), 1)
+        self.assertLess(float(np.mean(np.abs(seam - (np.arange(40) * 0.5 + 2.0)))), 2.0)
+
+        # 2) 带明确横向拼板缝 + 木纹波动的桌面：拼接后缝线应贯穿原物体遮挡区
+        H, W = 360, 720
+        px_per_cm, table_cm = 8.0, [90.0, 45.0]
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        base = np.zeros((H, W, 3), dtype=np.float32)
+        grain = 8.0 * np.sin(yy / 9.0 + 0.4 * np.sin(xx / 90.0)) + 3.0 * np.sin(yy / 3.1 + xx / 170.0)
+        for c, val in enumerate((105.0, 140.0, 172.0)):
+            base[..., c] = val + grain
+        for seam_y in (90, 180, 270):
+            base[seam_y:seam_y + 2, :, :] *= 0.55
+        rng = np.random.default_rng(7)
+        base += rng.normal(0.0, 1.8, size=(H, W, 1)).astype(np.float32)
+        rect = np.clip(base, 0, 255).astype(np.uint8)
+        rect[120:240, 280:460] = (40, 55, 75)  # 居中深色物体（压住 y=180 的缝线）
+        H_img_to_world = np.array([[1.0 / px_per_cm, 0.0, -table_cm[0] / 2.0],
+                                   [0.0, 1.0 / px_per_cm, -table_cm[1] / 2.0],
+                                   [0.0, 0.0, 1.0]])
+        layout = {"objects": [{
+            "center_xz_cm": [0.0, 0.0], "width_cm": 22.5, "depth_cm": 15.0,
+            "yaw_deg": 0.0, "height_cm": 8.0,
+        }]}
+        cleaned, mask, info = synthesize_clean_tabletop(
+            rect, layout, {}, [], H_img_to_world, table_cm, px_per_cm)
+        self.assertTrue(info["used"])
+        self.assertEqual(info.get("synthesis"), "image_quilting")
+        self.assertGreater(int(info.get("quilt_patches", 0)), 4)
+        self.assertGreaterEqual(int(info.get("seam_lines_reconstructed", 0)), 2)
+        seam_rows = info.get("seam_rows_px", [])
+        self.assertTrue(any(abs(int(r) - 180) <= 4 for r in seam_rows), seam_rows)
+        r = min(seam_rows, key=lambda v: abs(int(v) - 180))
+        lum = cleaned.astype(np.float32).mean(axis=2)
+        ref = 0.5 * (lum[max(r - 8, 0)] + lum[min(r + 8, H - 1)])
+        contrast = ref - lum[r]
+        # 缝线在干净列（x=120）与被物体占用的列（x=370）都应连续存在
+        self.assertGreater(float(contrast[100:200].mean()), 8.0)
+        self.assertGreater(float(contrast[330:430].mean()), 8.0)
+        # 修补区域整体应与干净木面同色，而不是深色物体残影
+        region_mean = cleaned[135:225, 300:440].astype(np.float32).mean(axis=(0, 1))
+        clean_mean = cleaned[135:225, 100:240].astype(np.float32).mean(axis=(0, 1))
+        self.assertLess(float(np.linalg.norm(region_mean - clean_mean)), 30.0)
+        self.assertGreater(float(np.linalg.norm(region_mean - np.array([40.0, 55.0, 75.0]))), 120.0)
+
     def test_procedural_special_shapes(self):
         """monitor/keyboard/plant/banana/mug/vase 程序化形状、包围盒、UV 与 label 推断。"""
         from tabletop_pipeline.procedural import build_object, infer_shape

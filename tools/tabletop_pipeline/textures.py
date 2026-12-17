@@ -421,6 +421,217 @@ def build_tabletop_cleanup_mask(rect_bgr: np.ndarray, layout: dict | None,
     return mask
 
 
+def _min_cut_vertical(err: np.ndarray) -> np.ndarray:
+    """Efros-Freeman 图像拼接最小误差边界：在 err(h,w) 上找自上而下、每行横移 ≤1 的
+    最小累积误差路径，返回每行切分列 seam[row]（列 < seam 取旧块，列 >= seam 取新块）。"""
+    e = np.asarray(err, dtype=np.float64)
+    h, w = e.shape
+    if h <= 1 or w <= 1:
+        return np.zeros(h, dtype=np.int32)
+    dp = e.copy()
+    back = np.zeros((h, w), dtype=np.int32)
+    for i in range(1, h):
+        prev = dp[i - 1]
+        ext = np.concatenate(([np.inf], prev, [np.inf]))
+        cand = np.stack([ext[0:w], ext[1:w + 1], ext[2:w + 2]], axis=0)  # 左/中/右
+        idx = np.argmin(cand, axis=0)  # 0,1,2 -> 偏移 -1,0,+1
+        dp[i] += cand[idx, np.arange(w)]
+        back[i] = np.arange(w, dtype=np.int32) + idx - 1
+    seam = np.zeros(h, dtype=np.int32)
+    seam[-1] = int(np.argmin(dp[-1]))
+    for i in range(h - 1, 0, -1):
+        seam[i - 1] = back[i, seam[i]]
+    return seam
+
+
+def _detect_plank_seams(grain_full: np.ndarray, clean: np.ndarray) -> tuple[np.ndarray, list[dict]]:
+    """检测桌面纹理中的强横向拼板缝（dark straight seam），从待拼接的 grain 中剥离，
+    返回 (去掉缝线后的 grain, seams 列表)。Image Quilting 假设局部平稳纹理，若把细长
+    拼板缝当普通纹理随机裁块，会在块内产生断线；因此把成条拼板缝作为结构层单独保留，
+    在木纹拼接后再按原位置连续重绘。实拍无明显拼板缝时返回空列表、不改动原 grain。"""
+    g = grain_full.copy()
+    H, Wp = g.shape[:2]
+    clean_bool = clean > 0
+    lum = g.mean(axis=2)
+    row_med = np.full(H, np.nan, dtype=np.float32)
+    min_count = max(16, int(0.05 * Wp))
+    for y in range(H):
+        m = clean_bool[y]
+        if int(m.sum()) >= min_count:
+            row_med[y] = float(np.median(lum[y, m]))
+    valid = np.isfinite(row_med)
+    if int(valid.sum()) < H // 2:
+        return g, []
+    r = np.interp(np.arange(H), np.nonzero(valid)[0], row_med[valid])
+    try:
+        from scipy.ndimage import median_filter
+        base = median_filter(r, size=21, mode="nearest")
+    except Exception:
+        return g, []
+    dip = r - base
+    # 拼板缝线宽 1~6px 且整行明显偏暗（8-bit 亮度下降 >12）；纹理起伏通常低于该阈值
+    strong = dip < -12.0
+    runs: list[tuple[int, int]] = []
+    y = 0
+    while y < H:
+        if not strong[y]:
+            y += 1
+            continue
+        y0 = y
+        while y < H and strong[y]:
+            y += 1
+        y1 = y
+        if 1 <= (y1 - y0) <= 8:
+            runs.append((y0, y1))
+    seams: list[dict] = []
+    for y0, y1 in runs:
+        # 以 dip 能量加权求缝中心，半宽覆盖暗线 + 两侧过渡
+        ys = np.arange(y0, y1, dtype=np.float64)
+        wgt = np.maximum(-dip[y0:y1], 1e-3)
+        center = int(round(float(np.sum(ys * wgt) / np.sum(wgt))))
+        half = int(np.clip(max(3, (y1 - y0) // 2 + 2), 3, 5))
+        a, b = max(0, center - half), min(H, center + half + 1)
+        if b - a < 3:
+            continue
+        cols = clean_bool[a:b].all(axis=0)
+        if int(cols.sum()) < max(8, int(0.05 * Wp)):
+            cols = clean_bool[a:b].any(axis=0)
+        band = np.median(g[a:b][:, cols, :], axis=1).astype(np.float32)  # (n,3)
+        t = np.linspace(0.0, 1.0, len(band), dtype=np.float32)[:, None]
+        baseline = band[0:1] * (1.0 - t) + band[-1:] * t
+        profile = band - baseline
+        seams.append({"center": int(center), "half": int(half),
+                      "a": int(a), "b": int(b), "profile": profile})
+        # 从待拼接 grain 中移除该缝线带：上下相邻行线性插值补平
+        y_top = max(0, a - 1)
+        y_bot = min(H - 1, b)
+        tt = ((np.arange(a, b, dtype=np.float32) - y_top) /
+              max(float(y_bot - y_top), 1.0))[:, None, None]
+        g[a:b] = g[y_top:y_top + 1] * (1.0 - tt) + g[y_bot:y_bot + 1] * tt
+    return g, seams
+
+
+def _apply_plank_seams(grain: np.ndarray, seams: list[dict]) -> np.ndarray:
+    """把检测到的连续拼板缝结构按原位置加回已合成的木纹层。"""
+    if not seams:
+        return grain
+    out = grain.copy()
+    H = out.shape[0]
+    for s in seams:
+        a, b = int(s["a"]), int(s["b"])
+        if a >= H or b <= 0:
+            continue
+        prof = np.asarray(s["profile"], dtype=np.float32)
+        src_a = max(0, a)
+        dst_a = max(0, -a)
+        n = min(b, H) - src_a
+        if n <= 0:
+            continue
+        out[src_a:src_a + n] += prof[dst_a:dst_a + n][:, None, :]
+    return out
+
+
+def _quilt_wood_grain(grain_full: np.ndarray, clean: np.ndarray, H: int, Wp: int,
+                      px_per_cm: float) -> tuple[np.ndarray | None, dict]:
+    """Efros-Leung/Freeman 图像拼接（Image Quilting）：从干净木面采样多块木纹样本，
+    按重叠区 SSD 选择最匹配块，并用动态规划最小误差边界切割缝合，避免镜像平铺的
+    明显周期/对称重复。返回 (quilted_grain 或 None, 诊断信息)。"""
+    clean_bin = (clean > 0).astype(np.uint8)
+    clean_eroded = cv2.erode(clean_bin, np.ones((5, 5), np.uint8), iterations=1)
+    clean_eroded[:2, :] = 0
+    clean_eroded[-2:, :] = 0
+    clean_eroded[:, :2] = 0
+    clean_eroded[:, -2:] = 0
+    integral = cv2.integral(clean_eroded)
+
+    def valid_starts(ph: int, pw: int):
+        hh, ww = clean_eroded.shape[:2]
+        if ph > hh or pw > ww:
+            return np.empty(0, np.int32), np.empty(0, np.int32)
+        s = (integral[ph:, pw:] - integral[:-ph, pw:] -
+             integral[ph:, :-pw] + integral[:-ph, :-pw])
+        ys, xs = np.nonzero(s == ph * pw)
+        return ys.astype(np.int32), xs.astype(np.int32)
+
+    pw = int(np.clip(round(18.0 * px_per_cm), 96, 240))
+    ph = int(np.clip(round(9.0 * px_per_cm), 48, 128))
+    ys = xs = np.empty(0, np.int32)
+    # 若干净区域放不下目标块尺寸，逐步缩小块尺寸；仍放不下则回退旧镜像平铺
+    for _ in range(6):
+        pw = min(pw, Wp)
+        ph = min(ph, H)
+        ys, xs = valid_starts(ph, pw)
+        if len(xs) >= 16:
+            break
+        pw = max(48, int(pw * 0.85))
+        ph = max(32, int(ph * 0.85))
+    if len(xs) < 8 or pw < 32 or ph < 24:
+        return None, {"synthesis": "mirror_tile", "quilt_reason": "clean_patches_too_few"}
+
+    rng = np.random.default_rng(20261217)
+    ov_x = max(6, int(round(pw / 6.0)))
+    ov_y = max(6, int(round(ph / 6.0)))
+    step_x = max(8, pw - ov_x)
+    step_y = max(8, ph - ov_y)
+    n_candidates = 96
+    canvas_h = H + ph + step_y
+    canvas_w = Wp + pw + step_x
+    out = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
+    n_patches = 0
+    for y in range(0, H, step_y):
+        for x in range(0, Wp, step_x):
+            # 随机采样候选块（随机水平/竖直翻转，木纹主方向保持横向）
+            idx = rng.integers(0, len(xs), size=n_candidates)
+            cands = []
+            for k in idx:
+                sy, sx = int(ys[k]), int(xs[k])
+                patch = grain_full[sy:sy + ph, sx:sx + pw].astype(np.float32).copy()
+                patch -= patch.mean(axis=(0, 1), keepdims=True)
+                if rng.random() < 0.5:
+                    patch = patch[:, ::-1]
+                if rng.random() < 0.5:
+                    patch = patch[::-1, :]
+                cands.append(patch)
+            best_patch = None
+            best_cost = np.inf
+            for patch in cands:
+                cost = 0.0
+                if x > 0:
+                    diff = patch[:, :ov_x] - out[y:y + ph, x:x + ov_x]
+                    cost += float(np.mean(diff * diff))
+                if y > 0:
+                    diff = patch[:ov_y, :] - out[y:y + ov_y, x:x + pw]
+                    cost += float(np.mean(diff * diff))
+                if cost < best_cost:
+                    best_cost = cost
+                    best_patch = patch
+            assert best_patch is not None
+            alpha = np.ones((ph, pw), dtype=np.float32)
+            if x > 0:
+                err = ((best_patch[:, :ov_x] - out[y:y + ph, x:x + ov_x]) ** 2).sum(axis=2)
+                seam = _min_cut_vertical(err)  # 每行最佳切分列
+                cols = np.arange(ov_x, dtype=np.float32)[None, :]
+                # 1.5px 羽化过渡，避免二值切口在缩略图下形成硬线
+                a = np.clip((cols - seam[:, None].astype(np.float32) + 0.5) / 1.5, 0.0, 1.0)
+                alpha[:, :ov_x] *= a
+            if y > 0:
+                err = ((best_patch[:ov_y, :] - out[y:y + ov_y, x:x + pw]) ** 2).sum(axis=2)
+                seam = _min_cut_vertical(err.T)  # 每列最佳切分行
+                rows = np.arange(ov_y, dtype=np.float32)[:, None]
+                a = np.clip((rows - seam[None, :].astype(np.float32) + 0.5) / 1.5, 0.0, 1.0)
+                alpha[:ov_y, :] *= a
+            region = out[y:y + ph, x:x + pw]
+            out[y:y + ph, x:x + pw] = region * (1.0 - alpha[..., None]) + best_patch * alpha[..., None]
+            n_patches += 1
+    return out[:H, :Wp], {
+        "synthesis": "image_quilting",
+        "quilt_patch_px": [int(pw), int(ph)],
+        "quilt_overlap_px": [int(ov_x), int(ov_y)],
+        "quilt_source_positions": int(len(xs)),
+        "quilt_patches": int(n_patches),
+    }
+
+
 def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
                               annotations: dict | None, detections: list[dict] | None,
                               H_img_to_world: np.ndarray | None, table_cm: list[float],
@@ -452,25 +663,37 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
         info["reason"] = "clean_wood_area_too_small"
         return rect_bgr, mask, info
 
-    # ---- 1. 干净木面样本：取最大干净矩形中心，保留高频木纹 ----
-    margin = max(3, int(round(0.75 * px_per_cm)))
-    bw2, bh2 = max(8, bw - 2 * margin), max(8, bh - 2 * margin)
-    tw = min(bw2, max(min_w, int(round(37.5 * px_per_cm))))
-    th = min(bh2, max(min_h, int(round(18.75 * px_per_cm))))
-    x0 = bx + margin + (bw2 - tw) // 2
-    y0 = by + margin + (bh2 - th) // 2
-    patch = rect_bgr[y0:y0 + th, x0:x0 + tw].astype(np.float32)
-    patch_low = cv2.GaussianBlur(patch, (0, 0), max(8.0, 2.75 * px_per_cm))
-    grain = patch - patch_low
-    grain -= grain.mean(axis=(0, 1), keepdims=True)
-    tile = np.concatenate([grain, grain[:, ::-1]], axis=1)
-    tile = np.concatenate([tile, tile[::-1]], axis=0)
-    rep_y = H // tile.shape[0] + 2
-    rep_x = Wp // tile.shape[1] + 2
-    tiled = np.tile(tile, (rep_y, rep_x, 1))[:H, :Wp]
+    # ---- 1. 干净木纹：优先 Image Quilting 多块拼接，样本不足时回退镜像平铺 ----
+    imgf = rect_bgr.astype(np.float32)
+    grain_sigma = max(8.0, 2.75 * px_per_cm)
+    grain_full = imgf - cv2.GaussianBlur(imgf, (0, 0), grain_sigma)
+    grain_for_quilt, plank_seams = _detect_plank_seams(grain_full, clean)
+    tiled, qinfo = _quilt_wood_grain(grain_for_quilt, clean, H, Wp, px_per_cm)
+    info.update(qinfo)
+    if tiled is not None:
+        tiled = _apply_plank_seams(tiled, plank_seams)
+        info["seam_lines_reconstructed"] = int(len(plank_seams))
+        if plank_seams:
+            info["seam_rows_px"] = [int(s["center"]) for s in plank_seams]
+    if tiled is None:
+        margin = max(3, int(round(0.75 * px_per_cm)))
+        bw2, bh2 = max(8, bw - 2 * margin), max(8, bh - 2 * margin)
+        tw = min(bw2, max(min_w, int(round(37.5 * px_per_cm))))
+        th = min(bh2, max(min_h, int(round(18.75 * px_per_cm))))
+        x0 = bx + margin + (bw2 - tw) // 2
+        y0 = by + margin + (bh2 - th) // 2
+        patch = rect_bgr[y0:y0 + th, x0:x0 + tw].astype(np.float32)
+        patch_low = cv2.GaussianBlur(patch, (0, 0), grain_sigma)
+        grain = patch - patch_low
+        grain -= grain.mean(axis=(0, 1), keepdims=True)
+        tile = np.concatenate([grain, grain[:, ::-1]], axis=1)
+        tile = np.concatenate([tile, tile[::-1]], axis=0)
+        rep_y = H // tile.shape[0] + 2
+        rep_x = Wp // tile.shape[1] + 2
+        tiled = np.tile(tile, (rep_y, rep_x, 1))[:H, :Wp]
+        info["sample_rect_px"] = [int(x0), int(y0), int(tw), int(th)]
 
     # ---- 2. 低频木色/照明：稳健多项式曲面（Huber 迭代重加权） ----
-    imgf = rect_bgr.astype(np.float32)
     blur_sigma = 4.4 * px_per_cm
     guide = cv2.GaussianBlur(imgf, (0, 0), blur_sigma)
     valid = mask == 0
@@ -507,7 +730,6 @@ def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
 
     info.update({
         "used": True,
-        "sample_rect_px": [int(x0), int(y0), int(tw), int(th)],
         "largest_clean_rect_px": [int(bx), int(by), int(bw), int(bh)],
         "mask_coverage": float((mask > 0).mean()),
     })
