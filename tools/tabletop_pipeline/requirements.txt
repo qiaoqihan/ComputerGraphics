@@ -1,0 +1,19 @@
+# tabletop_pipeline（B 部分：算法与管线）依赖
+# 测试环境：Python 3.12（Windows 11 + PowerShell），版本为本机实测通过版本
+numpy>=2.0
+opencv-python>=4.8
+Pillow>=10.0
+matplotlib>=3.8
+trimesh>=4.4
+fast-simplification>=0.1.7      # 外部网格二次误差减面（trimesh.simplify_quadric_decimation 后端）
+
+# ---- 可选：仅在需要自动 YOLOv8 检测/分割时安装 ----
+ultralytics>=8.2
+torch>=2.0                      # 按机器情况安装 CPU / CUDA 版本即可；本机实测 torch 2.14.1 + ultralytics 8.4.244
+
+# 说明：
+# 1) 纯管线（--no-yolo）只需前 5 项；ultralytics 采用函数内延迟导入，未安装也能运行。
+# 2) 权重文件（yolov8n-seg.pt / yolov8n.pt）请提前放到 <工作根>/models/，或通过 --model 指定路径。
+#    ultralytics 自动联网下载在部分环境会因 SSL 证书失败，建议手动下载本地权重。
+# 3) 本管线在中文 Windows 路径下使用 io_utils 的 imread_unicode/imwrite_unicode 读写图像，
+#    OpenCV 直接调用中文路径会失败，请勿绕过。

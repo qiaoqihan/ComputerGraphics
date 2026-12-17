@@ -1,0 +1,551 @@
+"""布局求解：检测框/分割轮廓 -> 真实底面尺寸与朝向 -> 贴地/堆叠/防碰撞约束。
+
+输入：
+- objects_spec.json（组内模板，可扩展可选字段）
+- detections.json（YOLOv8 输出）与 annotations/<scene>.json（人工补标、yaw 修正、尺寸覆盖）
+- 俯拍桌面单应矩阵 H（像素 -> 桌面世界 (X,Z) cm）
+输出：
+- layout.json：每个物体在桌面坐标系下的中心 (x,z)、底面高度 y、yaw、底面尺寸 (w,d)、高度 h 等
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .asset_norm import inspect_asset_dims
+from .geometry import (
+    OrientedFootprint,
+    clamp_inside_table,
+    footprint_aabb,
+    norm_angle_90,
+    obb_overlap,
+    wrap_angle_deg,
+)
+from .homography import bbox_to_world_footprint, polygon_to_world_footprint
+from .procedural import (
+    DEFAULT_COLORS_RGB,
+    DEFAULT_HEIGHTS_CM,
+    infer_shape,
+)
+
+# 物体标签别名（中文/英文/COCO 语义 -> 统一语义 match key）
+LABEL_ALIASES: dict[str, list[str]] = {
+    "手机": ["phone", "cell_phone", "cell phone", "cellphone"],
+    "水杯": ["mug", "cup", "杯子"],
+    "杯子": ["mug", "cup"],
+    "马克杯": ["mug", "cup"],
+    "笔记本": ["laptop", "笔记本电脑"],
+    "笔记本电脑": ["laptop", "notebook_pc"],
+    "电脑": ["laptop"],
+    "书": ["book", "books"],
+    "书本": ["book"],
+    "教材": ["book"],
+    "鼠标": ["mouse"],
+    "纸巾盒": ["tissue_box", "tissue", "tissuebox", "box"],
+    "抽纸": ["tissue_box", "tissue"],
+    "耳机": ["headphones", "headphone", "earphone", "earphones"],
+    "键盘": ["keyboard"],
+    "显示器": ["monitor", "tv"],
+    "瓶子": ["bottle"],
+    "水壶": ["bottle", "kettle"],
+    "碗": ["bowl"],
+    "苹果": ["apple"],
+    "橙子": ["orange"],
+    "香蕉": ["banana"],
+    "摆件": ["toy", "teddy bear", "ornament"],
+}
+
+
+def _norm(s: str) -> str:
+    return str(s).strip().lower().replace(" ", "_")
+
+
+def _candidate_labels(obj: dict[str, Any]) -> set[str]:
+    keys: set[str] = set()
+    for raw in (obj.get("id", ""), obj.get("label", ""), obj.get("shape", "")):
+        if raw:
+            keys.add(_norm(raw))
+            for a in LABEL_ALIASES.get(str(raw), []):
+                keys.add(_norm(a))
+            for a in LABEL_ALIASES.get(str(raw).lower(), []):
+                keys.add(_norm(a))
+    for extra in obj.get("match_labels", []) or []:
+        keys.add(_norm(extra))
+    return keys
+
+
+def _det_matches(det: dict[str, Any], keys: set[str]) -> bool:
+    return _norm(det.get("semantic", "")) in keys or _norm(det.get("class_name", "")) in keys
+
+
+def _is_external(obj: dict[str, Any]) -> bool:
+    if obj.get("model_file"):
+        src = str(obj.get("source", "")).lower()
+        if src in ("procedural", "proc", "programmatic", "rule"):
+            return False
+        return True
+    return False
+
+
+def _resolve_model_path(obj: dict[str, Any], input_root: Path, spec_dir: Path) -> Path | None:
+    mf = obj.get("model_file")
+    if not mf:
+        return None
+    p = Path(mf)
+    candidates = [p] if p.is_absolute() else [
+        spec_dir / p if not str(mf).startswith("assets_raw") else spec_dir.parent / p,
+        input_root / p,
+        input_root.parent / p,
+        input_root / "assets_raw" / p,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float) -> tuple[float, dict[str, float]]:
+    """返回 (height_cm, proc_dims)。"""
+    label = obj.get("label") or obj.get("id") or ""
+    shape = infer_shape(label, obj.get("shape"))
+    thickness = obj.get("thickness_cm")
+    height = obj.get("height_cm")
+    dims: dict[str, float] = {"width": float(width), "depth": float(depth)}
+    if shape == "laptop":
+        bt = float(thickness if thickness is not None else 1.8)
+        sh = float(obj.get("screen_height_cm", 0.58 * width))
+        tilt = float(obj.get("screen_tilt_deg", 15.0))
+        dims.update({"base_thickness": bt, "screen_height": sh, "screen_tilt_deg": tilt,
+                     "height": float(height if height is not None else bt + sh * math.cos(math.radians(tilt)))})
+        return dims["height"], dims
+    if shape in ("box", "book", "phone", "tissue_box"):
+        h = height if height is not None else (
+            thickness if thickness is not None else DEFAULT_HEIGHTS_CM.get(label, DEFAULT_HEIGHTS_CM["default"]))
+        if label and label in DEFAULT_HEIGHTS_CM and height is None and thickness is None:
+            h = DEFAULT_HEIGHTS_CM[label]
+        dims["height"] = float(h)
+        return float(h), dims
+    if shape == "cylinder":
+        r = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 9.5))
+        dims.update({"radius": width / 2.0, "height": r})
+        return r, dims
+    if shape == "ellipsoid":
+        h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 5.0))
+        dims.update({"rx": width / 2.0, "ry": h / 2.0, "rz": depth / 2.0})
+        return h, dims
+    h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 5.0))
+    dims["height"] = h
+    return h, dims
+
+
+def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
+                 annotations: dict[str, Any] | None, H_img_to_world: np.ndarray,
+                 input_root: str | Path, spec_dir: str | Path | None = None,
+                 collision_eps_cm: float = 0.02, table_margin_cm: float = 0.4,
+                 max_iters: int = 80) -> dict[str, Any]:
+    """核心布局求解，返回 layout.json 结构。"""
+    annotations = annotations or {}
+    input_root = Path(input_root)
+    spec_dir = Path(spec_dir) if spec_dir else input_root
+    table_cm = [float(v) for v in spec.get("table_cm", [120.0, 60.0, 3.0])]
+    if len(table_cm) == 2:
+        table_cm.append(3.0)
+    W, D, T = table_cm[0], table_cm[1], table_cm[2]
+    table_height = float(spec.get("table_height_cm", 75.0))
+
+    warnings: list[str] = []
+    manual_boxes: dict[str, dict[str, Any]] = {}
+    for mb in annotations.get("manual_boxes", []) or []:
+        key = mb.get("id") or mb.get("label")
+        if key:
+            manual_boxes[_norm(key)] = mb
+    yaw_overrides: dict[str, float] = {_norm(k): float(v) for k, v in (annotations.get("object_yaw_deg") or {}).items()}
+    size_overrides: dict[str, list[float]] = {_norm(k): [float(v[0]), float(v[1])]
+                                              for k, v in (annotations.get("object_size_cm") or {}).items()}
+    position_overrides: dict[str, list[float]] = {_norm(k): [float(v[0]), float(v[1])]
+                                                  for k, v in (annotations.get("object_position_cm") or {}).items()}
+
+    used_det = set()
+    entries: list[dict[str, Any]] = []
+
+    for idx, obj in enumerate(spec.get("objects", [])):
+        if str(obj.get("role", "")).lower() in ("table", "desk"):
+            continue
+        oid = str(obj.get("id", f"obj{idx}"))
+        label = str(obj.get("label", oid))
+        keys = _candidate_labels(obj)
+        keys.add(_norm(oid)); keys.add(_norm(label))
+        shape = infer_shape(label, obj.get("shape"))
+        external = _is_external(obj)
+        measured_from = ""
+        fp = None
+        matched_det = None
+        matched_manual = None
+
+        # 1) 人工补标优先（按 id / label）
+        for k in (_norm(oid), _norm(label)):
+            if k in manual_boxes:
+                matched_manual = manual_boxes[k]
+                break
+        # 2) 或使用指明的 detection 索引/ID
+        if matched_manual is None and obj.get("detection_index") is not None:
+            di = int(obj["detection_index"])
+            if 0 <= di < len(detections):
+                matched_det = detections[di]
+                used_det.add(di)
+        # 3) 否则用 YOLO 检测按语义匹配（取置信度最高且未使用）
+        if matched_manual is None and matched_det is None:
+            cands = [(i, d) for i, d in enumerate(detections)
+                     if i not in used_det and _det_matches(d, keys)]
+            if cands:
+                cands.sort(key=lambda t: -float(t[1].get("confidence", 0.0)))
+                matched_det = cands[0][1]
+                used_det.add(cands[0][0])
+
+        if matched_manual is not None:
+            bbox = matched_manual["bbox"]
+            fp = bbox_to_world_footprint(bbox, H_img_to_world)
+            fp.source = "manual"
+            measured_from = "manual_box"
+            if matched_manual.get("yaw_deg") is not None:
+                yaw_overrides[_norm(oid)] = float(matched_manual["yaw_deg"])
+        elif matched_det is not None:
+            poly = matched_det.get("mask_polygon")
+            used_mask = False
+            if poly is not None:
+                try:
+                    fp = polygon_to_world_footprint(np.asarray(poly), H_img_to_world)
+                    used_mask = True
+                    fp.source = "mask"
+                except Exception:
+                    fp = None
+            if fp is None:
+                fp = bbox_to_world_footprint(matched_det["bbox"], H_img_to_world)
+                fp.source = "bbox"
+            measured_from = f"yolo_{'seg' if used_mask else 'det'}({matched_det.get('class_name', '')})"
+            # 合理性检查：分割轮廓异常（例如把整张桌子/桌布当成物体）时退回 bbox
+            if fp.width > W * 0.9 or fp.depth > W * 0.9 or fp.width <= 1.0 or fp.depth <= 1.0:
+                warnings.append(f"{oid}: 检测足迹异常 ({fp.width:.1f}x{fp.depth:.1f} cm)，改用检测框")
+                fp = bbox_to_world_footprint(matched_det["bbox"], H_img_to_world)
+                fp.source = "bbox"
+        else:
+            # 4) 规格文件直接给定的兜底位置/尺寸（或默认占位）
+            fb_pos = obj.get("fallback_position_cm") or position_overrides.get(_norm(oid))
+            fb_size = obj.get("fallback_footprint_cm") or size_overrides.get(_norm(oid)) or obj.get("footprint_cm")
+            if fb_pos is not None and fb_size is not None:
+                fp = OrientedFootprint(cx=float(fb_pos[0]), cz=float(fb_pos[1]),
+                                       width=float(fb_size[0]), depth=float(fb_size[1]),
+                                       yaw_deg=0.0, source="fallback")
+                measured_from = "spec_fallback"
+                warnings.append(f"{oid}: 未匹配到检测/补标，使用规格文件中的兜底位置与尺寸（需人工核对）")
+            else:
+                # 暂放桌面中心，后面 collide 逻辑会推开；标记 needs_review
+                fp = OrientedFootprint(cx=0.0, cz=0.0, width=14.0, depth=10.0, yaw_deg=0.0, source="placeholder")
+                measured_from = "placeholder"
+                warnings.append(f"{oid}: 未匹配到检测/补标，也没有兜底数据，已放在中心占位（needs_review）")
+
+        assert fp is not None
+        # 尺寸覆盖
+        for k in (_norm(oid), _norm(label)):
+            if k in size_overrides:
+                fp.width, fp.depth = size_overrides[k][0], size_overrides[k][1]
+        if obj.get("size_cm"):
+            fp.width, fp.depth = float(obj["size_cm"][0]), float(obj["size_cm"][1])
+        if obj.get("width_cm"):
+            fp.width = float(obj["width_cm"])
+        if obj.get("depth_cm"):
+            fp.depth = float(obj["depth_cm"])
+        # 中心位置覆盖
+        if obj.get("position_cm") is not None:
+            fp.cx, fp.cz = float(obj["position_cm"][0]), float(obj["position_cm"][1])
+        for k in (_norm(oid), _norm(label)):
+            if k in position_overrides:
+                fp.cx, fp.cz = position_overrides[k][0], position_overrides[k][1]
+        # yaw 覆盖
+        yaw_override = None
+        for k in (_norm(oid), _norm(label)):
+            if k in yaw_overrides:
+                yaw_override = yaw_overrides[k]
+                break
+        if obj.get("yaw_deg") is not None and yaw_override is None:
+            yaw_override = float(obj["yaw_deg"])
+
+        # 轴对齐 2D 框 + 已知 yaw 时，可由 AABB 精确反解旋转矩形自身长宽：
+        #   A = w|cosθ| + d|sinθ|,  B = w|sinθ| + d|cosθ|
+        #   => w = (cA - sB)/(c²-s²), d = (cB - sA)/(c²-s²)
+        # 仅在来源是 axis-aligned bbox（检测框或人工补标框）、且 |det| 不太小（避开 ~45° 病态）时使用。
+        if yaw_override is not None and fp.source in ("bbox", "manual") and fp.raw_quad_world is not None \
+                and abs(norm_angle_90(float(yaw_override))) < 44.0 and not obj.get("size_cm") \
+                and not obj.get("width_cm") and not obj.get("footprint_cm"):
+            rq = np.asarray(fp.raw_quad_world, dtype=np.float64).reshape(-1, 2)
+            A = float(rq[:, 0].max() - rq[:, 0].min())
+            B = float(rq[:, 1].max() - rq[:, 1].min())
+            th = math.radians(float(yaw_override))
+            c, s = abs(math.cos(th)), abs(math.sin(th))
+            det = c * c - s * s
+            if abs(det) > 0.15 and A > 0.5 and B > 0.5:
+                w_s = (c * A - s * B) / det
+                d_s = (c * B - s * A) / det
+                if 0.5 < w_s < max(A, B) * 1.2 and 0.5 < d_s < max(A, B) * 1.2:
+                    fp.cx = float((rq[:, 0].min() + rq[:, 0].max()) / 2.0)
+                    fp.cz = float((rq[:, 1].min() + rq[:, 1].max()) / 2.0)
+                    fp.width, fp.depth = float(w_s), float(d_s)
+                    measured_from += "+yaw_aabb_solve"
+        if yaw_override is not None:
+            fp.yaw_deg = float(yaw_override)
+
+        # 统一约定：局部 X 为长边（width >= depth）
+        if fp.depth > fp.width:
+            fp.width, fp.depth = fp.depth, fp.width
+            fp.yaw_deg = norm_angle_90(fp.yaw_deg - 90.0)
+        fp.yaw_deg = wrap_angle_deg(fp.yaw_deg)
+        fp.width = max(0.5, fp.width)
+        fp.depth = max(0.5, fp.depth)
+
+        # 高度
+        proc_dims: dict[str, float] = {}
+        asset_info: dict[str, Any] | None = None
+        asset_path = _resolve_model_path(obj, input_root, spec_dir) if external else None
+        if external:
+            if asset_path is None:
+                warnings.append(f"{oid}: 找不到外部资产文件 model_file={obj.get('model_file')}，回退为程序化占位")
+                external = False
+            else:
+                try:
+                    info = inspect_asset_dims(asset_path, obj.get("up_axis", "Y"),
+                                              float(obj.get("asset_yaw_offset_deg", 0.0)))
+                    asset_info = info
+                    h_est = info["aspect_height_over_long"] * fp.width
+                    if obj.get("height_cm") is not None:
+                        h_est = float(obj["height_cm"])
+                    else:
+                        # 用资产自身长宽比修正深度（避免视觉上超出/不足检测框）
+                        ratio = min(info["extents_raw"][0], info["extents_raw"][2]) / max(info["extents_raw"][0], info["extents_raw"][2])
+                        asset_depth = fp.width * ratio
+                        if abs(asset_depth - fp.depth) / max(fp.depth, 1e-6) > 0.20:
+                            warnings.append(
+                                f"{oid}: 资产自身长宽比给出深度 {asset_depth:.1f}cm 与检测深度 {fp.depth:.1f}cm 相差>20%，"
+                                f"碰撞检测取较大值")
+                            fp.depth = max(fp.depth, asset_depth)
+                    height_cm = float(h_est)
+                    proc_dims = {}
+                except Exception as e:
+                    warnings.append(f"{oid}: 读取外部资产失败 ({e})，回退为程序化占位")
+                    external = False
+                    asset_path = None
+        if not external:
+            height_cm, proc_dims = _procedural_dims_and_height(obj, fp.width, fp.depth)
+
+        needs_review = fp.source in ("placeholder",)
+        entries.append({
+            "id": oid,
+            "label": label,
+            "shape": shape if not external else "external",
+            "source": obj.get("source", "procedural"),
+            "is_external": bool(external),
+            "asset_path": str(asset_path) if asset_path else None,
+            "asset_info": asset_info,
+            "proc_dims": proc_dims,
+            "spec_index": idx,
+            "center_xz_cm": [float(fp.cx), float(fp.cz)],
+            "base_y_cm": 0.0,
+            "height_cm": float(height_cm),
+            "width_cm": float(fp.width),
+            "depth_cm": float(fp.depth),
+            "yaw_deg": float(fp.yaw_deg),
+            "footprint_source": fp.source,
+            "measured_from": measured_from,
+            "needs_review": bool(needs_review),
+            "adjustments_cm": [0.0, 0.0],
+            "scale_basis": obj.get("scale_basis", ""),
+            "on_top_of": obj.get("on_top_of"),
+            "textures": obj.get("textures", {}),
+            "material": obj.get("material", {}),
+            "spec_object": obj,
+        })
+
+    by_id = {e["id"]: e for e in entries}
+
+    # ---------- 贴地 / 堆叠：按 on_top_of 递归求 base_y ----------
+    visiting: set[str] = set()
+
+    def resolve_base(e: dict[str, Any]) -> float:
+        eid = e["id"]
+        sup = e.get("on_top_of")
+        if not sup:
+            e["base_y_cm"] = 0.0
+            return 0.0
+        sup_list = sup if isinstance(sup, list) else [sup]
+        if eid in visiting:
+            warnings.append(f"{eid}: on_top_of 存在循环依赖，忽略")
+            e["base_y_cm"] = 0.0
+            return 0.0
+        visiting.add(eid)
+        top = 0.0
+        for s in sup_list:
+            base = by_id.get(s) or by_id.get(str(s))
+            if base is None:
+                warnings.append(f"{eid}: on_top_of={s} 不存在，按贴桌面处理")
+                continue
+            resolve_base(base)
+            top = max(top, base["base_y_cm"] + base["height_cm"])
+        visiting.discard(eid)
+        e["base_y_cm"] = float(top)
+        return e["base_y_cm"]
+
+    for e in entries:
+        resolve_base(e)
+
+    # 子孙映射：移动支撑物时带动其上的物体
+    children: dict[str, list[str]] = {e["id"]: [] for e in entries}
+    for e in entries:
+        sup = e.get("on_top_of")
+        if sup:
+            for s in (sup if isinstance(sup, list) else [sup]):
+                if s in children:
+                    children[s].append(e["id"])
+
+    def _move_with_children(eid: str, dx: float, dz: float, adjusted: dict[str, list[float]]):
+        stack = [eid]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            ce = by_id[cur]
+            ce["center_xz_cm"][0] += dx
+            ce["center_xz_cm"][1] += dz
+            adjusted[cur][0] += dx
+            adjusted[cur][1] += dz
+            stack.extend(children.get(cur, []))
+
+    adjusted: dict[str, list[float]] = {e["id"]: [0.0, 0.0] for e in entries}
+
+    # ---------- 边界夹取 + 同层 AABB 防碰撞 ----------
+    for _it in range(max_iters):
+        changed = False
+        # 1) 边界
+        for e in entries:
+            cx, cz = e["center_xz_cm"]
+            nx, nz, dx, dz = clamp_inside_table(
+                cx, cz, e["width_cm"], e["depth_cm"], e["yaw_deg"], W, D, margin=table_margin_cm)
+            if abs(dx) <= 1e-6 and abs(dz) <= 1e-6:
+                # 底面比桌面还大（如错误标注/视差导致），clamp_inside_table 会跳过；
+                # 至少把中心夹回桌面内部，避免物体被推到桌面外。
+                limx = max(0.0, W / 2.0 - table_margin_cm)
+                limz = max(0.0, D / 2.0 - table_margin_cm)
+                tx = min(max(cx, -limx), limx)
+                tz = min(max(cz, -limz), limz)
+                if abs(tx - cx) > 1e-6 or abs(tz - cz) > 1e-6:
+                    dx, dz = tx - cx, tz - cz
+                    nx, nz = tx, tz
+                    if _it == 0:
+                        warnings.append(
+                            f"{e['id']}: 底面尺寸 {e['width_cm']:.1f}x{e['depth_cm']:.1f}cm 超出桌面可用范围，"
+                            "无法完全置于桌面内，请检查 2D 框/尺寸是否包含物体高度造成的视差")
+            if abs(dx) > 1e-6 or abs(dz) > 1e-6:
+                _move_with_children(e["id"], dx, dz, adjusted)
+                changed = True
+        # 2) 两两碰撞（仅当竖直区间真实重叠时）
+        def _inside(e: dict[str, Any], dx: float = 0.0, dz: float = 0.0) -> bool:
+            x0, z0, x1, z1 = footprint_aabb(
+                e["center_xz_cm"][0] + dx, e["center_xz_cm"][1] + dz,
+                e["width_cm"], e["depth_cm"], e["yaw_deg"])
+            limx = W / 2.0 - table_margin_cm + 1e-6
+            limz = D / 2.0 - table_margin_cm + 1e-6
+            return x0 >= -limx and x1 <= limx and z0 >= -limz and z1 <= limz
+
+        n = len(entries)
+        for i in range(n):
+            for j in range(i + 1, n):
+                a, b = entries[i], entries[j]
+                ya0, ya1 = a["base_y_cm"], a["base_y_cm"] + a["height_cm"]
+                yb0, yb1 = b["base_y_cm"], b["base_y_cm"] + b["height_cm"]
+                if min(ya1, yb1) - max(ya0, yb0) <= 0.05:
+                    continue  # 上下叠放/不接触，不视为碰撞
+                # 若 a 在 b 的支撑链上或反之，也在不同层，不会走到这里
+                res = obb_overlap(tuple(a["center_xz_cm"]), a["width_cm"], a["depth_cm"], a["yaw_deg"],
+                                  tuple(b["center_xz_cm"]), b["width_cm"], b["depth_cm"], b["yaw_deg"])
+                if res is None:
+                    continue
+                pen, nrm = res
+                if pen <= collision_eps_cm:
+                    continue
+                # 沿最小穿透轴推开（法向从 a 指向 b）；预留 0.03cm 间隙，
+                # 保证迭代结束后不会留下 >0.05cm 的“检查误差”。
+                # 关键：靠桌边的物体可能被边界夹回而陷入“推开-夹回”死循环，
+                # 因此先检查移动后是否仍在桌内；若对称推开不可行，则只移动仍在桌内的一方。
+                half_push = pen / 2.0 + 0.03
+                a_half = _inside(a, -nrm[0] * half_push, -nrm[1] * half_push)
+                b_half = _inside(b, nrm[0] * half_push, nrm[1] * half_push)
+                if a_half and b_half:
+                    _move_with_children(a["id"], -nrm[0] * half_push, -nrm[1] * half_push, adjusted)
+                    _move_with_children(b["id"], nrm[0] * half_push, nrm[1] * half_push, adjusted)
+                    changed = True
+                    continue
+                full_push = pen + 0.06
+                a_full = _inside(a, -nrm[0] * full_push, -nrm[1] * full_push)
+                b_full = _inside(b, nrm[0] * full_push, nrm[1] * full_push)
+                if a_full and not b_full:
+                    _move_with_children(a["id"], -nrm[0] * full_push, -nrm[1] * full_push, adjusted)
+                    changed = True
+                elif b_full and not a_full:
+                    _move_with_children(b["id"], nrm[0] * full_push, nrm[1] * full_push, adjusted)
+                    changed = True
+                elif a_full and b_full:
+                    _move_with_children(a["id"], -nrm[0] * half_push, -nrm[1] * half_push, adjusted)
+                    _move_with_children(b["id"], nrm[0] * half_push, nrm[1] * half_push, adjusted)
+                    changed = True
+                else:
+                    # 双方都无法在不越界的前提下让位（如物体尺寸过大或夹在中间）；
+                    # 不再反复推挤，留给最终碰撞检查报告并提示人工复核。
+                    if _it == 0:
+                        warnings.append(f"{a['id']}/{b['id']}: 桌面空间不足，无法自动消除重叠（pen={pen:.1f}cm），请人工复核")
+        if not changed:
+            break
+
+    # 最终写回调整量 / 标记
+    for e in entries:
+        dx, dz = adjusted[e["id"]]
+        e["adjustments_cm"] = [round(dx, 3), round(dz, 3)]
+        if math.hypot(dx, dz) > 1.5:
+            e["needs_review"] = True
+            warnings.append(f"{e['id']}: 防碰撞/边界约束移动了 {math.hypot(dx, dz):.2f} cm，请检查布局")
+        e["top_y_cm"] = round(e["base_y_cm"] + e["height_cm"], 3)
+        e["center_xz_cm"] = [round(float(e["center_xz_cm"][0]), 3), round(float(e["center_xz_cm"][1]), 3)]
+        e["yaw_deg"] = round(float(e["yaw_deg"]), 3)
+        e["width_cm"] = round(float(e["width_cm"]), 3)
+        e["depth_cm"] = round(float(e["depth_cm"]), 3)
+        e["height_cm"] = round(float(e["height_cm"]), 3)
+        e["base_y_cm"] = round(float(e["base_y_cm"]), 3)
+
+    # 最终碰撞检查（报告用）
+    collisions = []
+    for i in range(len(entries)):
+        for j in range(i + 1, len(entries)):
+            a, b = entries[i], entries[j]
+            if min(a["top_y_cm"], b["top_y_cm"]) - max(a["base_y_cm"], b["base_y_cm"]) <= 0.05:
+                continue
+            res = obb_overlap(tuple(a["center_xz_cm"]), a["width_cm"], a["depth_cm"], a["yaw_deg"],
+                              tuple(b["center_xz_cm"]), b["width_cm"], b["depth_cm"], b["yaw_deg"])
+            if res is not None and res[0] > 0.05:
+                collisions.append({"a": a["id"], "b": b["id"], "overlap_cm": round(res[0], 2)})
+
+    return {
+        "scene": spec.get("scene", ""),
+        "table_cm": [W, D, T],
+        "table_height_cm": table_height,
+        "scale_reference": spec.get("scale_reference", ""),
+        "objects": entries,
+        "collisions_remaining": collisions,
+        "warnings": warnings,
+        "unmatched_detections": [
+            {"index": i, "class_name": d.get("class_name"), "semantic": d.get("semantic"),
+             "confidence": d.get("confidence"), "bbox": d.get("bbox")}
+            for i, d in enumerate(detections) if i not in used_det
+        ],
+    }

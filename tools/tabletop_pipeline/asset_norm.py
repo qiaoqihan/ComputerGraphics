@@ -1,0 +1,257 @@
+"""外部 3D 资产（Tripo / 腾讯混元等）的减面与坐标系归一化。
+
+输入：任意外部 OBJ/GLB/PLY 等（推荐 Tripo 导出 OBJ + MTL + 漫反射 PNG）
+处理：
+1. 读入网格（trimesh），支持 Z 轴朝上自动转 Y 轴朝上；
+2. 可选绕 Y 轴的资产朝向补偿（asset_yaw_offset_deg，使物体"正面"朝向 -Z，即局部 +Z 为正面）；
+3. 清理退化面；若面数超过 max_faces 且允许，则做二次误差减面（纹理资产默认不强行减面，避免丢 UV）；
+4. 归一化：XZ 居中、底面 y=0，长边缩放至布局阶段测得的真实尺寸（cm）；
+5. 以 Dandelion 单位（1 单位 = 10 cm）重写 OBJ/MTL/PNG（g <name> 与 metadata 键一致）。
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .io_utils import ensure_dir, imwrite_unicode
+from .obj_writer import write_mtl, write_obj
+from .textures import mean_rgb_bgr01
+
+UP_AXIS_MATRICES = {
+    "Y": np.eye(3),
+    "Z": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]),   # 需上方为 +Z -> 旋转到 +Y
+    "Z-UP": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]),
+}
+
+
+def _rotate_y(verts: np.ndarray, deg: float) -> np.ndarray:
+    if abs(deg) < 1e-9:
+        return verts
+    t = math.radians(deg)
+    c, s = math.cos(t), math.sin(t)
+    R = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+    return verts @ R.T
+
+
+def load_mesh_any(path: str | Path):
+    """用 trimesh 读入任意网格，返回 trimesh.Trimesh（若为多几何 scene 则合并）。"""
+    import trimesh
+
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"外部资产不存在: {p}")
+    suffix = p.suffix.lower()
+    if suffix == ".obj":
+        loaded = trimesh.load(str(p), file_type="obj", force="scene", process=False)
+    else:
+        loaded = trimesh.load(str(p), force="scene", process=False)
+    if isinstance(loaded, trimesh.Scene):
+        geoms = list(loaded.geometry.values())
+        if len(geoms) == 0:
+            raise ValueError(f"资产中没有几何体: {p}")
+        if len(geoms) == 1:
+            mesh = geoms[0].copy()
+            # 应用节点变换（若 OBJ 被放在带变换的节点下）
+            try:
+                for node_name in loaded.graph.nodes_geometry:
+                    tf, geom_name = loaded.graph[node_name]
+                    if geom_name in loaded.geometry:
+                        mesh = loaded.geometry[geom_name].copy()
+                        mesh.apply_transform(tf)
+                        break
+            except Exception:
+                pass
+        else:
+            mesh = loaded.dump(concatenate=True)
+    else:
+        mesh = loaded
+    if not isinstance(mesh, trimesh.Trimesh):
+        raise ValueError(f"无法解析为三角网格: {p}")
+    return mesh
+
+
+def _extract_texture(mesh) -> tuple[np.ndarray | None, bool]:
+    """尝试从 trimesh 网格中取出漫反射贴图。返回 (BGR 图像 | None, 是否有 UV)。"""
+    uv = getattr(mesh.visual, "uv", None)
+    has_uv = uv is not None and len(uv) == len(mesh.vertices)
+    img = None
+    try:
+        mat = getattr(mesh.visual, "material", None)
+        if mat is not None:
+            pil_img = None
+            if hasattr(mat, "image") and mat.image is not None:
+                pil_img = mat.image
+            elif hasattr(mat, "baseColorTexture") and mat.baseColorTexture is not None:
+                pil_img = mat.baseColorTexture
+            if pil_img is not None:
+                if hasattr(pil_img, "convert"):
+                    pil_img = pil_img.convert("RGB")
+                    img = np.array(pil_img)[:, :, ::-1].copy()  # RGB->BGR
+    except Exception:
+        img = None
+    return img, bool(has_uv)
+
+
+def _material_color(mesh, tex_bgr: np.ndarray | None) -> tuple[float, float, float]:
+    if tex_bgr is not None:
+        return mean_rgb_bgr01(tex_bgr)
+    try:
+        mat = getattr(mesh.visual, "material", None)
+        if mat is not None:
+            for attr in ("baseColorFactor", "diffuse", "kd"):
+                val = getattr(mat, attr, None)
+                if val is not None:
+                    arr = np.asarray(val, dtype=np.float64).reshape(-1)
+                    if arr.size >= 3:
+                        arr = arr[:3]
+                        if arr.max() > 1.0:
+                            arr = arr / 255.0
+                        return float(arr[0]), float(arr[1]), float(arr[2])
+    except Exception:
+        pass
+    return (0.65, 0.65, 0.68)
+
+
+def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
+                    target_long_cm: float, up_axis: str = "Y",
+                    yaw_offset_deg: float = 0.0, max_faces: int = 12000,
+                    allow_texture_drop_on_decimate: bool = False,
+                    write_mtl_map: bool = True,
+                    file_stem: str | None = None) -> dict[str, Any]:
+    """把外部资产归一化并写出到场景目录（OBJ/MTL/PNG，单位=Dandelion 单位）。"""
+    import trimesh
+
+    out_dir = ensure_dir(out_dir)
+    mesh = load_mesh_any(src_path)
+    orig_faces = int(len(mesh.faces))
+    warnings: list[str] = []
+
+    V = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    F = np.asarray(mesh.faces, dtype=np.int64).copy()
+    UV = getattr(mesh.visual, "uv", None)
+    UV = None if UV is None else np.asarray(UV, dtype=np.float64).copy()
+    tex_bgr, has_uv = _extract_texture(mesh)
+
+    # 1) 朝上轴转换
+    key = (up_axis or "Y").upper()
+    M_up = UP_AXIS_MATRICES.get(key)
+    if M_up is None:
+        warnings.append(f"未知 up_axis={up_axis}，按 Y 朝上处理")
+        M_up = np.eye(3)
+    V = V @ M_up.T
+    # 2) 绕 Y 轴朝向补偿
+    V = _rotate_y(V, yaw_offset_deg)
+
+    # 3) 清理退化面
+    def _clean(V_, F_, UV_):
+        tri = V_[F_]
+        area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        keep = area > 1e-12
+        F2 = F_[keep]
+        used = np.zeros(len(V_), dtype=bool)
+        used[F2.reshape(-1)] = True
+        remap = -np.ones(len(V_), dtype=np.int64)
+        remap[used] = np.arange(int(used.sum()))
+        V2 = V_[used]
+        F2 = remap[F2]
+        UV2 = UV_[used] if UV_ is not None and len(UV_) == len(V_) else UV_
+        return V2, F2, UV2
+
+    V, F, UV = _clean(V, F, UV)
+
+    # 4) 面数控制（减少 GPU/软光栅负担；组内建议单物体 5k-15k，本管线默认上限 12k）
+    out_faces = int(len(F))
+    if max_faces and len(F) > max_faces:
+        can_decimate = (not has_uv) or allow_texture_drop_on_decimate
+        if can_decimate:
+            try:
+                tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
+                if UV is not None and len(UV) == len(V):
+                    tmp.visual = trimesh.visual.TextureVisuals(uv=UV)
+                dec = tmp.simplify_quadric_decimation(face_count=int(max_faces))
+                V = np.asarray(dec.vertices, dtype=np.float64)
+                F = np.asarray(dec.faces, dtype=np.int64)
+                UV_new = getattr(dec.visual, "uv", None)
+                if UV_new is not None and len(UV_new) == len(V):
+                    UV = np.asarray(UV_new, dtype=np.float64)
+                else:
+                    UV = None
+                    has_uv = False
+                out_faces = int(len(F))
+                warnings.append(f"已减面 {orig_faces} -> {out_faces}")
+            except Exception as e:  # pragma: no cover
+                warnings.append(f"减面失败（忽略，保留原网格）: {e}")
+                out_faces = int(len(F))
+        else:
+            warnings.append(
+                f"面数 {len(F)} 超过 max_faces={max_faces}，但资产带贴图；为避免减面丢失 UV，"
+                "保留原面数。建议在 Tripo/混元导出时选择低面数，或设置 allow_texture_drop_on_decimate。")
+            out_faces = int(len(F))
+
+    # 5) 归一化：XZ 居中、底面 y=0、长边 = target_long_cm
+    min_v = V.min(axis=0)
+    max_v = V.max(axis=0)
+    ext = max_v - min_v
+    long_raw = float(max(ext[0], ext[2]))
+    if long_raw < 1e-9:
+        raise ValueError(f"资产尺寸异常（长边为 0）: {src_path}")
+    scale_cm = float(target_long_cm) / long_raw
+    cx, cz = (min_v[0] + max_v[0]) / 2.0, (min_v[2] + max_v[2]) / 2.0
+    V = V - np.array([cx, min_v[1], cz], dtype=np.float64)
+    V = V * scale_cm
+    size_cm = [float(ext[0] * scale_cm), float(ext[1] * scale_cm), float(ext[2] * scale_cm)]
+    V_units = V / 10.0  # Dandelion 单位
+
+    # 6) 贴图与材质
+    stem = file_stem or name
+    mat_name = f"{name}_mat"
+    mtl_file = f"{stem}.mtl"
+    obj_file = f"{stem}.obj"
+    tex_file = None
+    if tex_bgr is not None and UV is not None and write_mtl_map:
+        tex_file = f"{stem}_tex.png"
+        imwrite_unicode(out_dir / tex_file, tex_bgr)
+    kd = _material_color(mesh, tex_bgr)
+    write_obj(out_dir / obj_file, name, V_units, UV if (UV is not None and len(UV) == len(V)) else None,
+              F, mtllib=mtl_file, mat_name=mat_name, scale_to_units=1.0)
+    write_mtl(out_dir / mtl_file, mat_name, kd=kd, ks=0.20, ns=35.0,
+              map_kd=tex_file if tex_file else None)
+
+    return {
+        "name": name,
+        "source_asset": str(src_path),
+        "obj_file": obj_file,
+        "mtl_file": mtl_file,
+        "texture_file": tex_file,
+        "has_uv": bool(UV is not None and len(UV) == len(V)),
+        "original_faces": orig_faces,
+        "faces": out_faces,
+        "warnings": warnings,
+        "size_cm": [round(v, 3) for v in size_cm],
+        "long_extent_cm": round(target_long_cm, 3),
+        "scale_cm_per_raw": scale_cm,
+        "height_cm": round(size_cm[1], 3),
+        "kd": [round(c, 4) for c in kd],
+    }
+
+
+def inspect_asset_dims(src_path: str | Path, up_axis: str = "Y",
+                       yaw_offset_deg: float = 0.0) -> dict[str, Any]:
+    """不落盘，读取外部资产归一化后的尺寸比例（供布局阶段估算高度/占用）。"""
+    mesh = load_mesh_any(src_path)
+    V = np.asarray(mesh.vertices, dtype=np.float64)
+    key = (up_axis or "Y").upper()
+    M_up = UP_AXIS_MATRICES.get(key, np.eye(3))
+    V = V @ M_up.T
+    V = _rotate_y(V, yaw_offset_deg)
+    ext = V.max(axis=0) - V.min(axis=0)
+    long_raw = float(max(ext[0], ext[2], 1e-9))
+    return {
+        "extents_raw": [float(e) for e in ext],
+        "aspect_height_over_long": float(ext[1] / long_raw),
+        "long_axis_is_x": bool(ext[0] >= ext[2]),
+        "aspect_x_over_z": float(ext[0] / max(ext[2], 1e-9)),
+    }

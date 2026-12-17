@@ -1,0 +1,336 @@
+"""数学与管线核心单元测试（仅依赖 numpy / cv2 / PIL / trimesh + 标准库）。
+
+运行：
+    set PYTHONPATH=D:\\Documents\\ComputerGraphics\\TabletopHW\\tools
+    python -m tabletop_pipeline.tests.test_math
+或：
+    python -m unittest tabletop_pipeline.tests.test_math -v
+覆盖：
+1. yaw 约定 / 四元数 / ZYX 欧拉分解一致性（与 Dandelion T·Rx·Ry·Rz 对齐）；
+2. 旋转矩形 OBB 分离轴检测（SAT）；
+3. 俯视单应性投影往返、rectified 像素 <-> 桌面平面往返；
+4. 2D 框 + yaw 反解真实底部长宽（由 AABB 反解 OBB）；
+5. 布局求解：堆叠 base_y、防碰撞推开、桌面边界夹取、4 邻域朝向归一化；
+6. view1 四角 solvePnP 相机位姿与像素级重投影误差 + 留出验证点；
+7. 外部带贴图 OBJ 归一化（Y 朝上、底面 y=0、长边尺寸、MTL map_Kd）；
+8. 导出目录校验器 validate_scene_dir（若 demo 已生成）。
+"""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+_TOOLS_DIR = Path(__file__).resolve().parents[2]
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+
+from tabletop_pipeline.geometry import (  # noqa: E402
+    footprint_aabb,
+    footprint_corners_world,
+    local_to_world_xz,
+    norm_angle_90,
+    obb_overlap,
+    rotation_matrix_to_euler_zyx,
+    yaw_rotation_matrix,
+    yaw_to_quaternion,
+)
+from tabletop_pipeline.homography import (  # noqa: E402
+    apply_homography,
+    bbox_to_world_footprint,
+    homography_image_to_table,
+    rectified_pixel_size,
+    table_plane_to_rectified_pixel,
+    rectified_pixel_to_table_plane,
+    table_world_corners_cm,
+)
+
+
+def _quat_to_rot(q) -> np.ndarray:
+    """Eigen 顺序四元数 [x, y, z, w] -> 3x3 旋转矩阵。"""
+    x, y, z, w = q
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+def _euler_rx_ry_rz(rx: float, ry: float, rz: float) -> np.ndarray:
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+    Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+    return Rx @ Ry @ Rz
+
+
+class TestGeometry(unittest.TestCase):
+    def test_yaw_convention_and_quaternion(self):
+        for deg in (-170.0, -90.0, -33.5, 0.0, 8.0, 90.0, 145.0, 170.0):
+            # 局部 +X 在 (X,Z) 平面的世界方向 = (cosθ, -sinθ)
+            wx, wz = local_to_world_xz(0.0, 0.0, deg, 1.0, 0.0)
+            self.assertAlmostEqual(wx, math.cos(math.radians(deg)), places=9)
+            self.assertAlmostEqual(wz, -math.sin(math.radians(deg)), places=9)
+
+            R = yaw_rotation_matrix(deg)
+            Rq = _quat_to_rot(yaw_to_quaternion(deg))
+            self.assertTrue(np.allclose(R, Rq, atol=1e-12), f"quaternion mismatch at {deg}")
+
+            # Dandelion: Rx·Ry·Rz 在纯 yaw 时等于 Ry(θ)
+            rx, ry, rz = rotation_matrix_to_euler_zyx(R)
+            self.assertTrue(np.allclose(_euler_rx_ry_rz(rx, ry, rz), R, atol=1e-10))
+            if abs(deg) <= 90.0:
+                self.assertAlmostEqual(math.degrees(ry), deg, places=6)
+
+    def test_footprint_corners_and_norm_angle(self):
+        pts = footprint_corners_world(10.0, -5.0, 20.0, 12.0, 0.0)
+        self.assertTrue(np.allclose(pts[:, 0].min(), 0.0))
+        self.assertTrue(np.allclose(pts[:, 0].max(), 20.0))
+        self.assertTrue(np.allclose(pts[:, 1].min(), -11.0))
+        self.assertTrue(np.allclose(pts[:, 1].max(), 1.0))
+        self.assertAlmostEqual(norm_angle_90(100.0), -80.0)
+        self.assertAlmostEqual(norm_angle_90(-100.0), 80.0)
+        self.assertAlmostEqual(norm_angle_90(95.0), -85.0)
+
+    def test_obb_sat(self):
+        # 同一矩形：必须判重叠
+        res = obb_overlap((0, 0), 20.0, 10.0, 25.0, (0, 0), 20.0, 10.0, 25.0)
+        self.assertIsNotNone(res)
+        self.assertGreater(res[0], 5.0)
+        # 沿局部 X 方向平移 25cm（半长 10+10=20 + 间隙）：不重叠
+        dx, dz = math.cos(math.radians(25.0)) * 25.0, -math.sin(math.radians(25.0)) * 25.0
+        res = obb_overlap((0, 0), 20.0, 10.0, 25.0, (dx, dz), 20.0, 10.0, 25.0)
+        self.assertIsNone(res)
+        # AABB 会误判但 OBB 不应误判：
+        # A: 20x4 @ yaw45 位于原点（AABB [-8.49,8.49]^2）；
+        # B: 4x20 @ yaw45 位于 (8.6,8.6)（AABB ≈ [0.11,17.09]^2，与 A 的 AABB 相交）；
+        # 沿 A 短轴 v=(0.707,0.707) 投影：d·v = 12.16 > A 半径 2 + B 半径 10 = 12 → 分离。
+        res = obb_overlap((0, 0), 20.0, 4.0, 45.0, (8.6, 8.6), 4.0, 20.0, 45.0)
+        self.assertIsNone(res)
+
+    def test_bbox_yaw_inversion(self):
+        W, D = 120.0, 60.0
+        table_xz = table_world_corners_cm([W, D, 3.0])
+        px_per_cm = 8.0
+        img_corners = np.array([[0, 0], [W * px_per_cm, 0],
+                                [W * px_per_cm, D * px_per_cm], [0, D * px_per_cm]], dtype=np.float64)
+        H = homography_image_to_table(img_corners, [W, D, 3.0])
+        # 世界角点 -> 像素
+        def w2p(xz):
+            return np.column_stack([(xz[:, 0] + W / 2) * px_per_cm, (xz[:, 1] + D / 2) * px_per_cm])
+        for yaw in (20.0, -15.0, 35.0):
+            cx, cz, w, d = 8.0, -4.0, 21.0, 14.8
+            corners = footprint_corners_world(cx, cz, w, d, yaw)
+            p = w2p(corners)
+            bbox = [p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()]
+            fp = bbox_to_world_footprint(bbox, H)
+            self.assertAlmostEqual(fp.cx, cx, places=3)
+            self.assertAlmostEqual(fp.cz, cz, places=3)
+            # 反解：A=|c|w+|s|d, B=|s|w+|c|d
+            rq = fp.raw_quad_world
+            A = rq[:, 0].max() - rq[:, 0].min()
+            B = rq[:, 1].max() - rq[:, 1].min()
+            th = math.radians(yaw)
+            c, s = abs(math.cos(th)), abs(math.sin(th))
+            det = c * c - s * s
+            w_s = (c * A - s * B) / det
+            d_s = (c * B - s * A) / det
+            self.assertAlmostEqual(w_s, w, places=3)
+            self.assertAlmostEqual(d_s, d, places=3)
+
+
+class TestHomography(unittest.TestCase):
+    def test_homography_roundtrip(self):
+        W, D = 120.0, 60.0
+        table_xz = table_world_corners_cm([W, D, 3.0])
+        src = np.array([[120, 80], [1500, 60], [1550, 980], [80, 1020]], dtype=np.float64)
+        H = homography_image_to_table(src, [W, D, 3.0])
+        back = apply_homography(H, src)
+        self.assertTrue(np.allclose(back, table_xz, atol=1e-6))
+        # 桌面平面 -> rectified 像素 -> 桌面平面
+        rw, rh = rectified_pixel_size([W, D, 3.0], 8.0)
+        wxz = np.array([[-W / 2, -D / 2], [0.0, 0.0], [W / 2, D / 2], [12.5, -7.5]])
+        px = table_plane_to_rectified_pixel(wxz, [W, D, 3.0], 8.0)
+        self.assertTrue(np.allclose(px[0], [0.0, 0.0], atol=1e-6))
+        self.assertTrue(np.allclose(px[2], [rw, rh], atol=1e-3))
+        wxz2 = rectified_pixel_to_table_plane(px, [W, D, 3.0], 8.0)
+        self.assertTrue(np.allclose(wxz2, wxz, atol=1e-3))
+
+
+class TestLayout(unittest.TestCase):
+    def _base_spec(self, objects):
+        return {
+            "scene": "unit",
+            "table_cm": [120.0, 60.0, 3.0],
+            "table_height_cm": 75.0,
+            "objects": objects,
+        }
+
+    def _identity_corners_H(self):
+        W, D = 120.0, 60.0
+        s = 8.0
+        img_corners = np.array([[0, 0], [W * s, 0], [W * s, D * s], [0, D * s]], dtype=np.float64)
+        return homography_image_to_table(img_corners, [W, D, 3.0])
+
+    def _world_bbox_px(self, cx, cz, w, d, yaw):
+        W, D, s = 120.0, 60.0, 8.0
+        pts = footprint_corners_world(cx, cz, w, d, yaw)
+        px = np.column_stack([(pts[:, 0] + W / 2) * s, (pts[:, 1] + D / 2) * s])
+        return [float(px[:, 0].min()), float(px[:, 1].min()), float(px[:, 0].max()), float(px[:, 1].max())]
+
+    def test_stack_bbox_yaw_and_collision(self):
+        from tabletop_pipeline.layout import solve_layout
+
+        H = self._identity_corners_H()
+        spec = self._base_spec([
+            {"id": "book1", "label": "book", "shape": "book", "thickness_cm": 2.0},
+            {"id": "book2", "label": "book", "shape": "book", "thickness_cm": 2.2, "on_top_of": "book1"},
+            {"id": "phone", "label": "phone", "shape": "phone"},
+        ])
+        ann = {
+            "manual_boxes": [
+                {"id": "book1", "label": "book", "bbox": self._world_bbox_px(8.0, -4.0, 21.0, 14.8, 20.0), "yaw_deg": 20.0},
+                {"id": "book2", "label": "book", "bbox": self._world_bbox_px(8.0, -4.0, 21.0, 14.8, 20.0), "yaw_deg": 20.0},
+                {"id": "phone", "label": "phone", "bbox": self._world_bbox_px(30.0, 12.0, 15.0, 7.2, 0.0), "yaw_deg": 0.0},
+            ]
+        }
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".")
+        objs = {o["id"]: o for o in layout["objects"]}
+        # 2D 框 + yaw 反解真实底部长宽
+        self.assertAlmostEqual(objs["book1"]["width_cm"], 21.0, delta=0.05)
+        self.assertAlmostEqual(objs["book1"]["depth_cm"], 14.8, delta=0.05)
+        self.assertAlmostEqual(objs["book1"]["yaw_deg"], 20.0, delta=0.01)
+        self.assertAlmostEqual(objs["phone"]["width_cm"], 15.0, delta=0.05)
+        self.assertAlmostEqual(objs["phone"]["depth_cm"], 7.2, delta=0.05)
+        # 贴地 / 堆叠
+        self.assertAlmostEqual(objs["book1"]["base_y_cm"], 0.0, places=6)
+        self.assertAlmostEqual(objs["book2"]["base_y_cm"], 2.0, places=3)
+        self.assertAlmostEqual(objs["book2"]["top_y_cm"], 4.2, places=3)
+        # 同投影的叠放书不应被判为碰撞
+        self.assertEqual(layout["collisions_remaining"], [])
+
+    def test_collision_push_and_boundary_clamp(self):
+        from tabletop_pipeline.layout import solve_layout
+
+        H = self._identity_corners_H()
+        spec = self._base_spec([
+            {"id": "a", "label": "book", "shape": "book"},
+            {"id": "b", "label": "book", "shape": "book"},
+            {"id": "c", "label": "phone", "shape": "phone"},
+        ])
+        # a/b 重叠 6cm；c 超出桌面右边界
+        ann = {"manual_boxes": [
+            {"id": "a", "label": "book", "bbox": self._world_bbox_px(-20.0, 0.0, 21.0, 14.8, 0.0), "yaw_deg": 0.0},
+            {"id": "b", "label": "book", "bbox": self._world_bbox_px(-14.0, 0.0, 21.0, 14.8, 0.0), "yaw_deg": 0.0},
+            {"id": "c", "label": "phone", "bbox": self._world_bbox_px(57.0, 20.0, 15.0, 7.2, 0.0), "yaw_deg": 0.0},
+        ]}
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".")
+        objs = {o["id"]: o for o in layout["objects"]}
+        res = obb_overlap(tuple(objs["a"]["center_xz_cm"]), objs["a"]["width_cm"], objs["a"]["depth_cm"], objs["a"]["yaw_deg"],
+                          tuple(objs["b"]["center_xz_cm"]), objs["b"]["width_cm"], objs["b"]["depth_cm"], objs["b"]["yaw_deg"])
+        self.assertTrue(res is None or res[0] <= 0.05, f"residual overlap {res}")
+        self.assertEqual(layout["collisions_remaining"], [])
+        # 边界：手机 AABB 必须完全落在桌面 [-60,60]x[-30,30] 内（margin 0.4）
+        x0, z0, x1, z1 = footprint_aabb(objs["c"]["center_xz_cm"][0], objs["c"]["center_xz_cm"][1],
+                                        objs["c"]["width_cm"], objs["c"]["depth_cm"], objs["c"]["yaw_deg"])
+        self.assertGreaterEqual(x0, -60.4)
+        self.assertLessEqual(x1, 60.0 - 0.4 + 1e-3)
+        self.assertLessEqual(z1, 30.0 - 0.4 + 1e-3)
+
+
+class TestCameraPnP(unittest.TestCase):
+    def test_solve_pnp_exact_reprojection(self):
+        from PIL import Image
+        from tabletop_pipeline.camera import project_points_world, solve_camera_pose
+
+        W, H = 1600, 1200
+        fx = fy = 1250.0
+        cx, cy = W / 2.0, H / 2.0
+        K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float64)
+        C = np.array([66.0, 84.0, 126.0], dtype=np.float64)
+        target = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        f = (target - C) / np.linalg.norm(target - C)
+        r = np.cross(f, np.array([0.0, 1.0, 0.0]))
+        r /= np.linalg.norm(r)
+        up_c = np.cross(r, f)
+        R = np.vstack([r, -up_c, f])  # 世界->相机（OpenCV：x 右 y 下 z 前）
+        t = -R @ C
+
+        def proj(P):
+            Pc = (R @ np.asarray(P, dtype=np.float64).reshape(3, 1) + t.reshape(3, 1)).reshape(3)
+            return np.array([fx * Pc[0] / Pc[2] + cx, fy * Pc[1] / Pc[2] + cy])
+
+        table_xz = table_world_corners_cm([120.0, 60.0, 3.0])
+        corners_world = np.column_stack([table_xz[:, 0], np.zeros(4), table_xz[:, 1]])
+        corners_px = np.array([proj(p) for p in corners_world])
+        eval_world = [(20.0, 0.0, -14.0), (-32.0, 0.0, -4.0), (45.0, 9.5, -3.0)]
+        eval_px = np.array([proj(p) for p in eval_world])
+
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "view1.png"
+            Image.new("RGB", (W, H), (180, 180, 180)).save(img_path)
+            pose = solve_camera_pose(
+                img_path, corners_px, [120.0, 60.0, 3.0],
+                camera_cfg={"fx_px": fx, "fy_px": fy},
+                eval_points=[{"name": f"p{i}", "xy": px, "world_cm": w}
+                             for i, (px, w) in enumerate(zip(eval_px, eval_world))],
+            )
+        self.assertTrue(pose["valid"])
+        self.assertLess(pose["reprojection_mean_px"], 1e-3)
+        self.assertLess(pose["reprojection_max_px"], 1e-2)
+        self.assertTrue(np.allclose(pose["camera_center_cm"], C, atol=1e-2), pose["camera_center_cm"])
+        self.assertLess(pose["eval_max_px"], 1e-2)
+        self.assertLess(pose["roll_error_deg"], 1e-3)
+        # project_points_world 与直接投影一致
+        proj2 = project_points_world(pose, np.array([[20.0, 0.0, -14.0]]))
+        self.assertTrue(np.allclose(proj2[0], eval_px[0], atol=1e-2))
+        # 输出的相机 metadata 单位 = 10cm
+        self.assertTrue(np.allclose(pose["camera_metadata"]["position"], C / 10.0, atol=1e-3))
+
+
+class TestAssetAndValidate(unittest.TestCase):
+    def test_normalize_external_mug(self):
+        from tabletop_pipeline.asset_norm import normalize_asset
+        from tabletop_pipeline.validate import validate_scene_dir
+
+        root = Path(__file__).resolve().parents[3]
+        src = root / "demo" / "01_采集与原始资产" / "assets_raw" / "mug" / "mug.obj"
+        if not src.exists():
+            self.skipTest(f"demo 资产不存在: {src}")
+        with tempfile.TemporaryDirectory() as td:
+            info = normalize_asset(src, td, "mug", target_long_cm=8.5, up_axis="Y")
+            self.assertTrue(info["has_uv"])
+            self.assertIsNotNone(info["texture_file"])
+            self.assertTrue((Path(td) / info["obj_file"]).exists())
+            self.assertTrue((Path(td) / info["mtl_file"]).exists())
+            self.assertTrue((Path(td) / info["texture_file"]).exists())
+            mtl_text = (Path(td) / info["mtl_file"]).read_text(encoding="utf-8")
+            self.assertIn("map_Kd", mtl_text)
+            # 顶点范围：底面 y=0，长边 8.5cm -> 0.85 Dandelion 单位
+            verts = []
+            for line in (Path(td) / info["obj_file"]).read_text(encoding="utf-8").splitlines():
+                if line.startswith("v "):
+                    verts.append([float(x) for x in line.split()[1:4]])
+            v = np.array(verts)
+            self.assertAlmostEqual(float(v[:, 1].min()), 0.0, places=4)
+            self.assertAlmostEqual(float(max(v[:, 0].max() - v[:, 0].min(), v[:, 2].max() - v[:, 2].min())), 0.85, places=3)
+            self.assertAlmostEqual(float(v[:, 0].min() + v[:, 0].max()), 0.0, places=4)
+            self.assertAlmostEqual(float(v[:, 2].min() + v[:, 2].max()), 0.0, places=4)
+            # 构造最小 MTL/OBJ 文件测试校验器不报错路径在 demo 场景上测试
+        for scene in ("main_desk", "generalize_desk"):
+            sd = root / "demo" / "02_导出场景与过程图" / scene
+            if not (sd / "metadata.json").exists():
+                continue
+            rep = validate_scene_dir(sd)
+            self.assertTrue(rep["ok"], f"{scene}: {rep.get('errors')}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,9 @@
+# 运行产物与大体积素材（不纳入代码仓库）
+demo/
+demo_real/
+models/
+test_assets/
+work/
+02_导出场景与过程图/
+__pycache__/
+*.pyc
