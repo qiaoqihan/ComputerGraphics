@@ -3,6 +3,11 @@
 用途：Dandelion 预编译版不解析 MTL 的 map_Kd，无法直观检查 B 部分导出的贴图效果；
 本模块直接读取场景目录的 metadata.json + OBJ/MTL/PNG，从场景相机渲染一张
 带贴图预览图（08_textured_preview.png），同时可用于核对 UV 朝向与模型外观。
+
+为提升物体边界/轮廓的观感，预览器采用：
+- SSAA 超采样抗锯齿（默认 2×2 渲染后用 INTER_AREA 下采样）；
+- 共享顶点法线插值的平滑着色（硬边重复顶点仍保持锐利棱线）；
+- 透视校正的双线性纹理采样。
 """
 from __future__ import annotations
 
@@ -10,6 +15,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 
 from .io_utils import imread_unicode, imwrite_unicode, load_json
@@ -76,9 +82,26 @@ def _load_material(scene_dir: Path, obj_path: Path) -> tuple[np.ndarray, np.ndar
     return kd, map_kd
 
 
+def _vertex_normals(Vw: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """按面积加权计算共享顶点法线：共享顶点网格做平滑着色，重复顶点保持硬边。"""
+    N = np.zeros_like(Vw)
+    tri = Vw[F]
+    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    for k in range(3):
+        np.add.at(N, F[:, k], fn)
+    ln = np.linalg.norm(N, axis=1, keepdims=True)
+    return N / np.where(ln < 1e-12, 1.0, ln)
+
+
 def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
-                         width: int = 1200, height: int = 800) -> bool:
-    """从场景 metadata 相机渲染带贴图预览图；成功返回 True。"""
+                         width: int = 1200, height: int = 800,
+                         supersample: int = 2) -> bool:
+    """从场景 metadata 相机渲染带贴图预览图；成功返回 True。
+
+    参考常见实时预览器的 SSAA（超采样抗锯齿）做法：先按 `supersample` 倍分辨率
+    光栅化（2×2 超采样覆盖物体的锯齿边界），完成后用 INTER_AREA 盒式下采样；
+    同时使用顶点法线插值的平滑着色与双线性纹理采样，避免曲面物体出现折面硬边。
+    """
     sd = Path(scene_dir)
     meta_path = sd / "metadata.json"
     if not meta_path.exists():
@@ -88,6 +111,8 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
     if not isinstance(cam, dict):
         return False
     W, H = int(width), int(height)
+    ss = max(1, min(4, int(supersample)))
+    Wr, Hr = W * ss, H * ss
     pos = np.asarray(cam["position"], dtype=np.float64)
     target = np.asarray(cam["target"], dtype=np.float64)
     fov = math.radians(float(cam.get("fov_y_degrees", 55.0)))
@@ -103,13 +128,13 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
         right /= np.linalg.norm(right)
     up = np.cross(right, fwd)
     Rwc = np.stack([right, up, -fwd], axis=1)
-    fy = (H / 2.0) / math.tan(fov / 2.0)
+    fy = (Hr / 2.0) / math.tan(fov / 2.0)
     fx = fy
     light_dir = np.array([0.35, 1.0, 0.55], dtype=np.float64)
     light_dir /= np.linalg.norm(light_dir)
 
-    color_buf = np.full((H, W, 3), 242, dtype=np.uint8)
-    zbuf = np.full((H, W), -np.inf, dtype=np.float64)
+    color_buf = np.full((Hr, Wr, 3), 242, dtype=np.uint8)
+    zbuf = np.full((Hr, Wr), -np.inf, dtype=np.float64)
 
     for g in meta.get("groups", []):
         fname = g.get("filename")
@@ -127,19 +152,20 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
             S = np.asarray(oinfo.get("scaling", [1, 1, 1]), dtype=np.float64)
             C = np.asarray(oinfo.get("center", [0, 0, 0]), dtype=np.float64)
             Vw = (V * S) @ R.T + C
+            Nw = _vertex_normals(Vw, F)
             Vc = (Vw - pos) @ Rwc
             z = Vc[:, 2]
-            xs = fx * Vc[:, 0] / (-z) + W / 2.0
-            ys = -fy * Vc[:, 1] / (-z) + H / 2.0
+            xs = fx * Vc[:, 0] / (-z) + Wr / 2.0
+            ys = -fy * Vc[:, 1] / (-z) + Hr / 2.0
             for ti, tri in enumerate(F):
                 zt = z[tri]
                 if np.any(zt >= -1e-6):
                     continue
                 px = np.stack([xs[tri], ys[tri]], axis=1)
                 x0 = max(int(math.floor(float(px[:, 0].min()))), 0)
-                x1 = min(int(math.ceil(float(px[:, 0].max()))), W - 1)
+                x1 = min(int(math.ceil(float(px[:, 0].max()))), Wr - 1)
                 y0 = max(int(math.floor(float(px[:, 1].min()))), 0)
-                y1 = min(int(math.ceil(float(px[:, 1].max()))), H - 1)
+                y1 = min(int(math.ceil(float(px[:, 1].max()))), Hr - 1)
                 if x1 < x0 or y1 < y0:
                     continue
                 a, b, c = px[0], px[1], px[2]
@@ -164,27 +190,51 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                 if nl < 1e-12:
                     continue
                 nrm /= nl
+                orient = 1.0
                 if float(np.dot(nrm, pos - Vw[tri].mean(axis=0))) < 0:
-                    nrm = -nrm
-                shade = 0.38 + 0.62 * max(0.0, float(np.dot(nrm, light_dir)))
+                    orient = -1.0
+                n0 = Nw[tri[0]] * orient
+                n1 = Nw[tri[1]] * orient
+                n2 = Nw[tri[2]] * orient
+                w0s = w0[m2]
+                w1s = w1[m2]
+                w2s = w2[m2]
+                nvec = w0s[:, None] * n0 + w1s[:, None] * n1 + w2s[:, None] * n2
+                nlen = np.linalg.norm(nvec, axis=1, keepdims=True)
+                nvec = nvec / np.where(nlen < 1e-12, 1.0, nlen)
+                ndl = np.clip(nvec @ light_dir, 0.0, 1.0)
+                shade = 0.38 + 0.62 * ndl
                 if tex is not None and FUV[ti, 0] >= 0 and len(UV) > int(FUV[ti].max()):
                     fuv = UV[FUV[ti]]
                     iz_m = iz[m2]
-                    w0m = w0[m2] / zt[0]
-                    w1m = w1[m2] / zt[1]
-                    w2m = w2[m2] / zt[2]
+                    w0m = w0s / zt[0]
+                    w1m = w1s / zt[1]
+                    w2m = w2s / zt[2]
                     u = (w0m * fuv[0, 0] + w1m * fuv[1, 0] + w2m * fuv[2, 0]) / iz_m
                     v = (w0m * fuv[0, 1] + w1m * fuv[1, 1] + w2m * fuv[2, 1]) / iz_m
-                    # OBJ 写出时 v 已翻转为向上；图像采样需再翻回向下
-                    ix = np.clip((u * tw).astype(np.int64), 0, tw - 1)
-                    iy = np.clip(((1.0 - v) * th).astype(np.int64), 0, th - 1)
-                    colors = tex[iy, ix].astype(np.float32) * shade
+                    # OBJ 写出时 v 已翻转为向上；图像采样需再翻回向下；双线性采样避免贴图像素锯齿
+                    tx = np.clip(u * tw - 0.5, 0.0, tw - 1.001)
+                    ty = np.clip((1.0 - v) * th - 0.5, 0.0, th - 1.001)
+                    ix0 = tx.astype(np.int64)
+                    iy0 = ty.astype(np.int64)
+                    ix1 = np.minimum(ix0 + 1, tw - 1)
+                    iy1 = np.minimum(iy0 + 1, th - 1)
+                    fxw = (tx - ix0)[:, None].astype(np.float32)
+                    fyw = (ty - iy0)[:, None].astype(np.float32)
+                    c00 = tex[iy0, ix0].astype(np.float32)
+                    c10 = tex[iy0, ix1].astype(np.float32)
+                    c01 = tex[iy1, ix0].astype(np.float32)
+                    c11 = tex[iy1, ix1].astype(np.float32)
+                    colors = (c00 * (1.0 - fxw) * (1.0 - fyw) + c10 * fxw * (1.0 - fyw) +
+                              c01 * (1.0 - fxw) * fyw + c11 * fxw * fyw)
+                    colors = colors * shade[:, None]
                 else:
-                    colors = np.broadcast_to((kd * 255.0 * shade).astype(np.float32),
-                                             (int(m2.sum()), 3))
+                    colors = (kd * 255.0).astype(np.float32)[None, :] * shade[:, None]
                 ys_idx, xs_idx = np.where(m2)
                 color_buf[y0 + ys_idx, x0 + xs_idx] = np.clip(colors, 0, 255).astype(np.uint8)
                 sub_z[m2] = depth[m2]
 
+    if ss > 1:
+        color_buf = cv2.resize(color_buf, (W, H), interpolation=cv2.INTER_AREA)
     imwrite_unicode(out_path, color_buf)
     return True

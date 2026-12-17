@@ -636,6 +636,42 @@ class TestAssetAndValidate(unittest.TestCase):
         vm2 = np.array(mon2["mesh"].verts, dtype=np.float64)
         self.assertAlmostEqual(float(vm2[:, 0].max() - vm2[:, 0].min()), 60.0, delta=0.3)
 
+    def test_hardcover_book_and_smooth_tessellation(self):
+        """精装书几何拆件（封面/书芯/圆脊）与曲面网格加密（边界更光滑）。"""
+        import numpy as np
+        from tabletop_pipeline.procedural import build_object
+        from tabletop_pipeline.preview import _vertex_normals
+
+        b = build_object("book", {"width": 21.0, "depth": 14.8, "height": 2.0})
+        mesh = b["mesh"]
+        v = np.array(mesh.verts, dtype=np.float64)
+        self.assertGreaterEqual(mesh.num_faces, 120)  # 旧单盒体仅 44 面
+        self.assertAlmostEqual(float(v[:, 0].max() - v[:, 0].min()), 21.0, delta=0.05)
+        self.assertAlmostEqual(float(v[:, 2].max() - v[:, 2].min()), 14.8, delta=0.05)
+        self.assertAlmostEqual(float(v[:, 1].max()), 2.0, delta=0.03)
+        self.assertAlmostEqual(float(v[:, 1].min()), 0.0, delta=1e-3)
+        self.assertIsNotNone(b["atlas"])
+        # 圆弧书脊最外端到达 -depth/2 但不超出碰撞足迹
+        self.assertAlmostEqual(float(v[:, 2].min()), -7.4, delta=0.05)
+
+        # 曲面物体加密细分：香蕉 28×18、花瓶/内腔 Catmull-Rom+48 段、盆栽叶片 10×5-8×5、鼠标 48×16
+        expectations = [
+            ("banana", {"width": 18.0, "depth": 7.0, "height": 3.5}, 1800),
+            ("vase", {"radius": 5.0, "height": 16.0}, 2000),
+            ("plant", {"width": 22.0, "depth": 22.0, "height": 18.0}, 2500),
+            ("mouse", {"width": 11.0, "depth": 6.2, "height": 3.5}, 1200),
+        ]
+        for shape, dims, min_faces in expectations:
+            m = build_object(shape, dims)["mesh"]
+            self.assertGreaterEqual(m.num_faces, min_faces, shape)
+            vv = np.array(m.verts, dtype=np.float64)
+            self.assertTrue(np.isfinite(vv).all(), shape)
+        # 顶点法线归一化（平滑着色）
+        V = np.array([[0, 1, 0], [-1, 0, 0], [0, 0, -1], [1, 0, 0]], dtype=np.float64)
+        F = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+        N = _vertex_normals(V, F)
+        self.assertTrue(np.allclose(np.linalg.norm(N, axis=1), 1.0, atol=1e-6))
+
     def test_mesh_silhouette_fit_curved_banana(self):
         """实际网格正交投影轮廓拟合：强弯曲双根香蕉的 yaw/尺寸恢复（TabletopGen 轮廓拟合思路）。"""
         from tabletop_pipeline.geometry import OrientedFootprint, local_to_world_xz
