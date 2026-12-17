@@ -540,6 +540,41 @@ class TestAssetAndValidate(unittest.TestCase):
         _, applied2 = clean_table_background(full, bg_lab, tol=28.0)
         self.assertFalse(applied2)
 
+    def test_desk_texture_cleanup_removes_object_ghosts(self):
+        """桌面纹理清理：根据布局足迹抹掉实拍物体残影并重铺干净木纹。"""
+        from tabletop_pipeline.textures import synthesize_clean_tabletop
+
+        H, W = 400, 800
+        px_per_cm, table_cm = 8.0, [100.0, 50.0]
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        base = np.zeros((H, W, 3), dtype=np.float32)
+        base[..., 0] = 165.0 + 12.0 * np.sin(yy / 25.0) + 0.02 * xx
+        base[..., 1] = 195.0 + 14.0 * np.sin(yy / 25.0) + 0.02 * xx
+        base[..., 2] = 220.0 + 16.0 * np.sin(yy / 25.0) + 0.02 * xx
+        rect = np.clip(base, 0, 255).astype(np.uint8)
+        rect[150:260, 300:470] = (45, 55, 70)  # 深色物体残影贴在图中央
+        rect[150:260, 300:470] = np.where(
+            (np.arange(150, 260)[:, None] % 17 < 3)[..., None], (40, 90, 200), rect[150:260, 300:470])
+        H_img_to_world = np.array([[1.0 / px_per_cm, 0.0, -table_cm[0] / 2.0],
+                                   [0.0, 1.0 / px_per_cm, -table_cm[1] / 2.0],
+                                   [0.0, 0.0, 1.0]])
+        layout = {"objects": [{
+            "center_xz_cm": [0.0, 0.0], "width_cm": 21.25, "depth_cm": 13.75,
+            "yaw_deg": 0.0, "height_cm": 10.0,
+        }]}
+        cleaned, mask, info = synthesize_clean_tabletop(
+            rect, layout, {}, [], H_img_to_world, table_cm, px_per_cm)
+        self.assertTrue(info["used"])
+        self.assertGreater(float((mask > 0).mean()), 0.05)
+        center = cleaned[175:235, 330:440].astype(np.float32)
+        wood = base[175:235, 330:440]
+        # 修补后中心区域应回到木色（与原木色均值差小），明显不再是深色物体
+        self.assertLess(float(np.linalg.norm(center.mean(axis=(0, 1)) - wood.mean(axis=(0, 1)))), 48.0)
+        self.assertGreater(float(center[..., 0].mean()), 130.0)
+        self.assertGreater(float(np.linalg.norm(center.mean(axis=(0, 1)) - np.array([45.0, 55.0, 70.0]))), 150.0)
+        # 边缘仍保持木色亮度，不会被深色物体污染
+        self.assertGreater(float(cleaned[8, 8, 0]), 120.0)
+
     def test_procedural_special_shapes(self):
         """monitor/keyboard/plant/banana/mug/vase 程序化形状、包围盒、UV 与 label 推断。"""
         from tabletop_pipeline.procedural import build_object, infer_shape
@@ -551,6 +586,7 @@ class TestAssetAndValidate(unittest.TestCase):
             ("banana", {"width": 18.0, "depth": 7.0, "height": 3.5}, 180, 3.5),
             ("mug", {"radius": 4.2, "height": 9.5}, 200, 9.5),
             ("vase", {"radius": 5.0, "height": 16.0}, 400, 16.05),
+            ("drawer_box", {"width": 23.0, "depth": 10.2, "height": 13.0, "drawer_count": 3}, 300, 13.05),
         ]
         for shape, dims, min_faces, max_h in cases:
             res = build_object(shape, dims)
@@ -573,8 +609,20 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertEqual(infer_shape("mouse"), "mouse")
         self.assertEqual(infer_shape("vase"), "vase")
         self.assertEqual(infer_shape("water bottle"), "vase")
+        self.assertEqual(infer_shape("drawer_box"), "drawer_box")
+        self.assertEqual(infer_shape("storage_box"), "drawer_box")
+        self.assertEqual(infer_shape("收纳盒"), "drawer_box")
 
-        # 显示器：俯视足迹表示底座时，屏幕宽度应按高度+画幅比例推导（16:9 -> 约 50cm）
+        # 三层抽屉柜：整体高度不超限，顶面浅色 + 橙色抽屉面板/白色把手图集
+        dres = build_object("drawer_box", {"width": 23.0, "depth": 10.2, "height": 13.0, "drawer_count": 3},
+                            style={"color": (0.72, 0.32, 0.16)})
+        self.assertGreaterEqual(dres["mesh"].num_faces, 300)
+        vd = np.array(dres["mesh"].verts, dtype=np.float64)
+        self.assertAlmostEqual(float(vd[:, 1].max()), 13.0, delta=0.05)
+        self.assertAlmostEqual(float(vd[:, 0].max() - vd[:, 0].min()), 23.0, delta=0.05)
+        # 抽屉面板/把手在 +Z 法向略微前凸，但不能超出桌面碰撞足迹太多
+        self.assertGreater(float(vd[:, 2].max()), 5.1 + 0.2)
+        self.assertLess(float(vd[:, 2].max()), 5.1 + 1.2)
         mon = build_object("monitor", {"width": 22.0, "depth": 21.0, "height": 34.0,
                                        "screen_aspect": 16.0 / 9.0})
         vm = np.array(mon["mesh"].verts, dtype=np.float64)

@@ -303,6 +303,38 @@ def make_book_edge_texture(cover_rgb01: tuple[float, float, float],
     return img
 
 
+def make_drawer_front_texture(rgb01: tuple[float, float, float],
+                              size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """抽屉面板纹理：塑料渐变 + 四周内缩暗边 + 顶部高光，配合几何抽屉缝使用。"""
+    w, h = size
+    img = make_gradient_side(rgb01, size=(w, h), top_shade=1.16, bottom_shade=0.74, noise=2.0)
+    # 圆角内缩阴影/高光边框，让平板面板有注塑件层次
+    pad_x, pad_y = max(3, int(w * 0.045)), max(4, int(h * 0.045))
+    cv2.rectangle(img, (pad_x, pad_y), (w - 1 - pad_x, h - 1 - pad_y),
+                  _solid_bgr(rgb01, 1.22), 2, cv2.LINE_AA)
+    cv2.rectangle(img, (pad_x + 2, pad_y + 2), (w - 3 - pad_x, h - 3 - pad_y),
+                  _solid_bgr(rgb01, 0.62), 2, cv2.LINE_AA)
+    # 顶部一条柔和反光带
+    hl = np.zeros((h, w), dtype=np.float32)
+    y0, y1 = int(h * 0.07), int(h * 0.18)
+    hl[y0:y1, :] = np.linspace(22.0, 0.0, y1 - y0, dtype=np.float32)[:, None]
+    img = np.clip(img.astype(np.float32) + hl[:, :, None], 0, 255).astype(np.uint8)
+    return img
+
+
+def make_drawer_top_texture(rgb01: tuple[float, float, float] = (0.88, 0.81, 0.66),
+                            size: tuple[int, int] = (768, 512)) -> np.ndarray:
+    """抽屉柜默认顶面纹理：浅色塑料面板 + 内缩压边线 + 轻微拉丝质感。"""
+    w, h = size
+    img = make_gradient_side(rgb01, size=(w, h), top_shade=1.05, bottom_shade=0.94, noise=2.2)
+    mx, my = int(w * 0.065), int(h * 0.085)
+    cv2.rectangle(img, (mx, my), (w - 1 - mx, h - 1 - my),
+                  _solid_bgr(rgb01, 0.72), 3, cv2.LINE_AA)
+    cv2.rectangle(img, (mx + 3, my + 3), (w - 4 - mx, h - 4 - my),
+                  _solid_bgr(rgb01, 1.13), 2, cv2.LINE_AA)
+    return img
+
+
 def make_phone_side_texture(rgb01: tuple[float, float, float],
                             size: tuple[int, int] = (256, 512)) -> np.ndarray:
     """手机侧边金属中框纹理：渐变 + 侧键凸起。"""
@@ -694,22 +726,24 @@ def add_cylinder(mesh: ProcMesh, cx: float, y0: float, cz: float, radius: float,
     r = float(radius)
     h = float(height)
     y1 = y0 + h
+    u0, v0, u1, v1 = uv_rect
     ring_b: list[int] = []
     ring_t: list[int] = []
     for i in range(segments + 1):
         th = 2.0 * math.pi * i / segments
         x = cx + r * math.cos(th)
         z = cz + r * math.sin(th)
-        u = i / segments
-        ring_b.append(mesh.add_vertex((x, y0, z), (u, 1.0)))
-        ring_t.append(mesh.add_vertex((x, y1, z), (u, 0.0)))
+        # UV 必须限制在 uv_rect 内；否则会横向采样整张图集，把相邻纹理贴到圆柱上
+        us = u0 + (u1 - u0) * (i / segments)
+        ring_b.append(mesh.add_vertex((x, y0, z), (us, v1)))
+        ring_t.append(mesh.add_vertex((x, y1, z), (us, v0)))
     for i in range(segments):
         i0, i1 = i, i + 1
         # 侧面四边形：底_i, 顶_i, 顶_{i+1}, 底_{i+1} -> 外法线
         mesh.faces.append((ring_b[i0], ring_t[i0], ring_t[i1]))
         mesh.faces.append((ring_b[i0], ring_t[i1], ring_b[i1]))
-    u_c = 0.5 * (uv_rect[0] + uv_rect[2])
-    v_c = 0.5 * (uv_rect[1] + uv_rect[3])
+    u_c = 0.5 * (u0 + u1)
+    v_c = 0.5 * (v0 + v1)
     cb = mesh.add_vertex((cx, y0, cz), (u_c, v_c))
     ct = mesh.add_vertex((cx, y1, cz), (u_c, v_c))
     # 顶盖：center, top_{i+1}, top_i -> +Y
@@ -717,12 +751,14 @@ def add_cylinder(mesh: ProcMesh, cx: float, y0: float, cz: float, radius: float,
     top_ring: list[int] = []
     for i in range(segments):
         th = 2.0 * math.pi * i / segments
-        top_ring.append(mesh.add_vertex((cx + r * math.cos(th), y1, cz + r * math.sin(th))))
+        top_ring.append(mesh.add_vertex((cx + r * math.cos(th), y1, cz + r * math.sin(th)),
+                                        (u_c, v_c)))
     base_idx_b = len(mesh.verts)
     bot_ring: list[int] = []
     for i in range(segments):
         th = 2.0 * math.pi * i / segments
-        bot_ring.append(mesh.add_vertex((cx + r * math.cos(th), y0, cz + r * math.sin(th))))
+        bot_ring.append(mesh.add_vertex((cx + r * math.cos(th), y0, cz + r * math.sin(th)),
+                                        (u_c, v_c)))
     for i in range(segments):
         i0, i1 = i, (i + 1) % segments
         mesh.faces.append((ct, top_ring[i1], top_ring[i0]))
@@ -859,10 +895,18 @@ def add_leaf(mesh: ProcMesh, origin: tuple[float, float, float], dir_x: float, d
 
 def add_banana(mesh: ProcMesh, width: float, depth: float, height: float,
                segments_len: int = 14, segments_around: int = 10,
-               uv_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)) -> None:
+               uv_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+               offset_x: float = 0.0, offset_z: float = 0.0, yaw_deg: float = 0.0) -> None:
     """月牙形香蕉：沿 X 轴长度 width、在 XZ 平面弯曲 depth、竖直截面高 height（底面 y=0）。"""
     w, d, h = float(width), float(depth), float(height)
     u0, v0, u1, v1 = uv_rect
+    yaw = math.radians(float(yaw_deg))
+    cy, sy = math.cos(yaw), math.sin(yaw)
+
+    def xf(p: np.ndarray) -> np.ndarray:
+        x, z = float(p[0]), float(p[2])
+        return np.array([x * cy + z * sy + offset_x, p[1], -x * sy + z * cy + offset_z],
+                        dtype=np.float64)
 
     def center(t: float) -> np.ndarray:
         x = (t - 0.5) * 0.94 * w
@@ -890,14 +934,14 @@ def add_banana(mesh: ProcMesh, width: float, depth: float, height: float,
         ry = 0.5 * h * prof * (0.78 + 0.22 * math.sin(math.pi * t))
         rs = 0.21 * d * prof * (0.80 + 0.20 * math.sin(math.pi * t))
         c3 = c + np.array([0.0, ry, 0.0])
-        centers3.append(c3)
+        centers3.append(xf(c3))
         row: list[int] = []
         for j in range(segments_around + 1):
             phi = 2.0 * math.pi * j / segments_around
             p = c3 + np.array([0.0, ry * math.cos(phi), 0.0]) + side * (rs * math.sin(phi))
             p[1] = max(0.0, p[1])
             s = j / float(segments_around)
-            row.append(mesh.add_vertex(p, (u0 + (u1 - u0) * t, v0 + (v1 - v0) * s)))
+            row.append(mesh.add_vertex(xf(p), (u0 + (u1 - u0) * t, v0 + (v1 - v0) * s)))
         rings.append(row)
     for i in range(segments_len):
         for j in range(segments_around):
@@ -1173,6 +1217,55 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         return {"mesh": mesh, "atlas": atlas.img,
                 "kd": style.get("color", mean_rgb),
                 "ks": float(style.get("ks", 0.16)), "ns": float(style.get("ns", 26.0))}
+
+    # ---------------- drawer_box ----------------
+    if shape == "drawer_box":
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        drawers = max(1, min(6, int(style.get("drawer_count", dims.get("drawer_count", 3)))))
+        body_rgb = tuple(float(c) for c in style.get("color", DEFAULT_COLORS_RGB.get("drawer_box", (0.74, 0.34, 0.17))))
+        top_img = textures.get("top")
+        if top_img is None:
+            top_img = make_drawer_top_texture()
+        atlas = Atlas(1536, 512, bg_bgr=(128, 128, 128))
+        top_rect = atlas.place(top_img, (0, 0, 768, 512))
+        side_rect = atlas.place(make_gradient_side(body_rgb, top_shade=1.12, bottom_shade=0.72),
+                                (768, 0, 1024, 512))
+        front_rect = atlas.place(make_drawer_front_texture(body_rgb), (1024, 0, 1280, 512))
+        handle_rect = atlas.solid((0.93, 0.92, 0.88), (1280, 0, 1536, 512), shade=1.0)
+        mesh = ProcMesh()
+        bevel = float(style.get("bevel_cm", min(0.30, max(0.12, 0.025 * h))))
+        add_beveled_box(mesh, -w / 2, w / 2, 0.0, h, -d / 2, d / 2, bevel=bevel,
+                        uv_top=top_rect, uv_side=side_rect, uv_bottom=side_rect,
+                        uv_chamfer=side_rect)
+        # 抽屉面板（前凸薄盒）+ 白色把手，形成类似塑料抽屉柜的层次；
+        # 即使 Dandelion 只显示 Kd 纯色，也能通过几何阴影看出抽屉分隔与把手。
+        frame = max(0.25, min(0.55, 0.045 * h))
+        gap = max(0.12, min(0.28, 0.022 * h))
+        margin_x = max(0.22, min(0.55, 0.025 * w))
+        usable_h = max(1.0, h - 2.0 * frame - (drawers - 1) * gap)
+        panel_h = usable_h / drawers
+        panel_depth = max(0.18, min(0.34, 0.025 * d))
+        z_front = d / 2.0
+        for i in range(drawers):
+            y_top = h - frame - i * (panel_h + gap)
+            y_bot = y_top - panel_h
+            add_beveled_box(mesh, -w / 2 + margin_x, w / 2 - margin_x, y_bot, y_top,
+                            z_front - 0.02, z_front + panel_depth,
+                            bevel=min(0.16, 0.20 * panel_h),
+                            uv_top=front_rect, uv_side=front_rect,
+                            uv_bottom=front_rect, uv_chamfer=front_rect)
+            hw = max(1.2, min(3.0, 0.15 * w))
+            hh = max(0.42, min(0.95, 0.20 * panel_h))
+            hc_y = y_top - max(0.38 * panel_h, 0.5 * hh + 0.10)
+            hd = max(0.24, min(0.45, 0.03 * d))
+            add_beveled_box(mesh, -hw / 2, hw / 2, hc_y - hh / 2, hc_y + hh / 2,
+                            z_front + panel_depth - 0.01, z_front + panel_depth + hd,
+                            bevel=min(0.10, 0.25 * hh, 0.30 * hd),
+                            uv_top=handle_rect, uv_side=handle_rect,
+                            uv_bottom=handle_rect, uv_chamfer=handle_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", body_rgb),
+                "ks": float(style.get("ks", 0.22)), "ns": float(style.get("ns", 34.0))}
 
     # ---------------- desk ----------------
     if shape == "desk":
@@ -1462,8 +1555,43 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         atlas = Atlas(768, 512)
         skin_rect = atlas.place(make_banana_texture(skin_rgb, (768, 512)), (0, 0, 768, 512))
         mesh = ProcMesh()
-        add_banana(mesh, w, d, h, segments_len=int(style.get("segments_len", 14)),
-                   segments_around=int(style.get("segments_around", 10)), uv_rect=skin_rect)
+        try:
+            n_bananas = int(dims.get("banana_count", style.get("banana_count", 2)))
+        except Exception:
+            n_bananas = 2
+        n_bananas = max(1, min(4, n_bananas))
+        if n_bananas == 1:
+            add_banana(mesh, w, d, h, segments_len=int(style.get("segments_len", 14)),
+                       segments_around=int(style.get("segments_around", 10)), uv_rect=skin_rect)
+        else:
+            # 一串 2~3 根香蕉：错位+小角度旋转摆放，再按整体包围盒归一化回目标足迹/
+            # 高度，既保留成串轮廓，也保证与检测框/碰撞足迹一致。
+            tmp = ProcMesh()
+            layouts = [(-0.07, -0.18, -7.0, 0.98, 0.90, 1.0),
+                       (0.05, 0.16, 13.0, 0.93, 0.84, 0.94),
+                       (-0.02, 0.02, 3.0, 0.86, 0.78, 0.88)]
+            for dx, dz, yaw, sw, sd, sh in layouts[:n_bananas]:
+                add_banana(tmp, w * sw, d * sd, h * sh,
+                           segments_len=int(style.get("segments_len", 14)),
+                           segments_around=int(style.get("segments_around", 10)),
+                           uv_rect=skin_rect, offset_x=dx * w, offset_z=dz * d, yaw_deg=yaw)
+            tv = np.array(tmp.verts, dtype=np.float64)
+            vmin, vmax = tv.min(axis=0), tv.max(axis=0)
+            span_x = max(vmax[0] - vmin[0], 1e-6)
+            span_z = max(vmax[2] - vmin[2], 1e-6)
+            span_y = max(vmax[1] - vmin[1], 1e-6)
+            sx = (w * 0.96) / span_x
+            sz = (d * 0.96) / span_z
+            sy = h / span_y
+            cx = 0.5 * (vmin[0] + vmax[0])
+            cz = 0.5 * (vmin[2] + vmax[2])
+            base_idx = len(mesh.verts)
+            for v in tv:
+                mesh.add_vertex(((v[0] - cx) * sx, (v[1] - vmin[1]) * sy, (v[2] - cz) * sz),
+                                (0.0, 0.0))
+            mesh.uvs[base_idx:] = list(tmp.uvs)
+            for f in tmp.faces:
+                mesh.faces.append(tuple(i + base_idx for i in f))
         return {"mesh": mesh, "atlas": atlas.img,
                 "kd": style.get("color", skin_rgb),
                 "ks": float(style.get("ks", 0.22)), "ns": float(style.get("ns", 32.0))}
@@ -1600,6 +1728,7 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
 # 默认尺寸/材质参数表（当 objects_spec.json / 检测都没有给出时使用）
 DEFAULT_HEIGHTS_CM: dict[str, float] = {
     "laptop": 2.0, "book": 2.0, "phone": 0.8, "tissue_box": 9.0,
+    "drawer_box": 13.0,
     "mug": 9.5, "cup": 9.5, "mouse": 3.5, "keyboard": 1.8, "monitor": 32.0,
     "bottle": 22.0, "bowl": 5.0, "apple": 7.5, "orange": 7.5, "banana": 3.5,
     "clock": 12.0, "vase": 16.0, "plant": 18.0, "toy": 10.0,
@@ -1608,7 +1737,7 @@ DEFAULT_HEIGHTS_CM: dict[str, float] = {
 
 DEFAULT_COLORS_RGB: dict[str, tuple[float, float, float]] = {
     "laptop": (0.26, 0.27, 0.29), "book": (0.62, 0.28, 0.22), "phone": (0.10, 0.11, 0.14),
-    "tissue_box": (0.86, 0.86, 0.84), "mug": (0.80, 0.80, 0.82), "cup": (0.80, 0.80, 0.82),
+    "tissue_box": (0.86, 0.86, 0.84), "drawer_box": (0.74, 0.34, 0.17), "mug": (0.80, 0.80, 0.82), "cup": (0.80, 0.80, 0.82),
     "mouse": (0.24, 0.24, 0.27), "keyboard": (0.22, 0.22, 0.24), "monitor": (0.14, 0.14, 0.16),
     "bottle": (0.55, 0.70, 0.82),
     "bowl": (0.85, 0.85, 0.88), "apple": (0.78, 0.18, 0.16), "orange": (0.90, 0.52, 0.12),
@@ -1634,6 +1763,8 @@ def infer_shape(label: str, explicit_shape: str | None = None) -> str:
         return "banana"
     if "tissue" in lb or "纸巾" in lb:
         return "tissue_box"
+    if "drawer" in lb or "storage_box" in lb or "收纳" in lb or "抽屉" in lb:
+        return "drawer_box"
     if "book" in lb or "书" in lb:
         return "book"
     if "phone" in lb or "手机" in lb:

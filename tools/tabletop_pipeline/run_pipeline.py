@@ -24,7 +24,7 @@ from .homography import rectify_top_image
 from .io_utils import ensure_dir, imwrite_unicode, imread_unicode, load_json, load_json_if_exists, save_json
 from .layout import solve_layout
 from .preview import render_scene_preview
-from .textures import resize_max
+from .textures import resize_max, synthesize_clean_tabletop
 from .validate import validate_scene_dir
 from .visualize import (
     draw_camera_overlay,
@@ -157,6 +157,14 @@ def cmd_build(args: argparse.Namespace) -> int:
                           spec_dir=spec_dir)
     save_json(wdir / "layout.json", layout)
 
+    # 清除桌面纹理中的物体/阴影残影（TabletopGen 风格：先把物体从桌面图移除再贴回桌面）
+    desk_clean_info: dict[str, Any] = {"used": False}
+    desk_texture = rect_top
+    if bool(spec.get("clean_desk_texture", True)):
+        desk_texture, desk_mask, desk_clean_info = synthesize_clean_tabletop(
+            rect_top, layout, ann, detections, H, spec["table_cm"], args.px_per_cm)
+    save_json(wdir / "desk_texture_clean.json", desk_clean_info)
+
     # 相机位姿
     view1_path = _resolve_view1_path(input_dir)
     camera_pose = None
@@ -198,10 +206,18 @@ def cmd_build(args: argparse.Namespace) -> int:
         layout=layout, spec=spec, output_dir=out_scene, rect_top_bgr=rect_top,
         table_cm=spec["table_cm"], px_per_cm=args.px_per_cm, annotations=ann,
         scene_input_dir=input_dir, input_root=root / "01_采集与原始资产",
-        camera_pose=camera_pose, view1_aspect=view1_aspect, max_faces=max_faces)
+        camera_pose=camera_pose, view1_aspect=view1_aspect, max_faces=max_faces,
+        desk_texture_bgr=desk_texture)
 
     # ---------------- 过程可视化 ----------------
     imwrite_unicode(pdir / "01_rectified_top.jpg", resize_max(rect_top, 1400), quality=92)
+    if desk_clean_info.get("used"):
+        imwrite_unicode(pdir / "01b_desk_texture_clean.jpg", resize_max(desk_texture, 1400), quality=92)
+        vis_mask = rect_top.copy()
+        vis_mask[desk_mask > 0] = (
+            vis_mask[desk_mask > 0].astype(np.float32) * 0.45 + np.array([40, 40, 230], np.float32) * 0.55
+        ).astype(np.uint8)
+        imwrite_unicode(pdir / "01c_desk_texture_mask.jpg", resize_max(vis_mask, 1400), quality=90)
     draw_detections(top_path, detections, pdir / "02_detections.jpg",
                     manual_boxes=ann.get("manual_boxes"), corners_px=ann.get("top_corners"))
     draw_layout_topview(layout, pdir / "03_layout_topview.png")
@@ -259,6 +275,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "warnings": build_report["warnings"],
         },
         "camera_metrics": camera_metrics,
+        "desk_texture_clean": desk_clean_info,
         "validation": validation,
     }
     save_json(pdir / "layout_report.json", summary)

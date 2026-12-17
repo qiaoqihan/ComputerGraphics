@@ -144,6 +144,12 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
         if obj.get("screen_tilt_deg") is not None:
             dims["screen_tilt_deg"] = float(obj["screen_tilt_deg"])
         return h, dims
+    if shape == "drawer_box":
+        h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get("drawer_box", 13.0))
+        dims["height"] = h
+        if obj.get("drawer_count") is not None:
+            dims["drawer_count"] = int(obj["drawer_count"])
+        return h, dims
     if shape in ("keyboard", "plant", "banana"):
         h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(shape, DEFAULT_HEIGHTS_CM["default"]))
         dims["height"] = h

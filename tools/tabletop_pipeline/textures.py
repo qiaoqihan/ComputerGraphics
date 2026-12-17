@@ -8,6 +8,7 @@ import numpy as np
 
 from .geometry import OrientedFootprint, footprint_corners_world
 from .homography import (
+    apply_homography,
     homography_image_to_table,
     rectified_pixel_size,
     rectify_top_image,
@@ -311,3 +312,203 @@ def make_default_texture(label: str, size: tuple[int, int] = (512, 512)) -> np.n
     img[..., 1] = np.clip(g + noise + grad + stripe, 0, 1)
     img[..., 2] = np.clip(b + noise + grad + stripe, 0, 1)
     return cv2.cvtColor((img * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+
+def _largest_clean_rectangle(clean: np.ndarray) -> tuple[int, int, int, int]:
+    """直方图法求二值图中最大全 1 矩形，返回 (x, y, w, h)。"""
+    H, W = clean.shape[:2]
+    heights = np.zeros(W, dtype=np.int32)
+    best_area, best = 0, (0, 0, 0, 0)
+    for y in range(H):
+        heights = np.where(clean[y] > 0, heights + 1, 0)
+        stack: list[tuple[int, int]] = []
+        for x in range(W + 1):
+            h = int(heights[x]) if x < W else 0
+            start = x
+            while stack and stack[-1][1] > h:
+                sx, sh = stack.pop()
+                area = sh * (x - sx)
+                if area > best_area:
+                    best_area = area
+                    best = (sx, y - sh + 1, x - sx, sh)
+                start = sx
+            if h > 0 and (not stack or stack[-1][1] < h):
+                stack.append((start, h))
+    return best
+
+
+def build_tabletop_cleanup_mask(rect_bgr: np.ndarray, layout: dict | None,
+                                annotations: dict | None, detections: list[dict] | None,
+                                H_img_to_world: np.ndarray | None, table_cm: list[float],
+                                px_per_cm: float) -> np.ndarray:
+    """生成俯视校正图上"需要从桌面纹理中抹掉的物体区域"掩膜。
+
+    参考 TabletopGen 的遮挡/物体移除思路：把照片上的 YOLO mask、人工框、顶面四边形
+    和布局足迹统一投影到校正图坐标，再用颜色补充（高饱和/暗色像素）兜住透视视差和
+    框选不完整造成的残留，最终返回 uint8 掩膜（255 表示物体/阴影，需重铺木纹）。
+    """
+    H, Wp = rect_bgr.shape[:2]
+    W, D = float(table_cm[0]), float(table_cm[1])
+    mask = np.zeros((H, Wp), dtype=np.uint8)
+    if H_img_to_world is None:
+        return mask
+    Hmat = np.asarray(H_img_to_world, dtype=np.float64)
+
+    def photo_to_rect(pts) -> np.ndarray:
+        p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        wpts = apply_homography(Hmat, p)
+        return np.stack([(wpts[:, 0] + W / 2.0) * px_per_cm,
+                         (wpts[:, 1] + D / 2.0) * px_per_cm], axis=1)
+
+    def fill(pts) -> None:
+        if pts is None or len(pts) < 3:
+            return
+        cv2.fillPoly(mask, [np.round(np.asarray(pts)).astype(np.int32)], 255)
+
+    for d in detections or []:
+        poly = d.get("mask_polygon")
+        if poly is not None and len(poly) >= 3:
+            fill(photo_to_rect(poly))
+    ann = annotations or {}
+    for mb in ann.get("manual_boxes", []) or []:
+        bbox = mb.get("bbox")
+        if bbox and len(bbox) == 4:
+            x0, y0, x1, y1 = bbox
+            fill(photo_to_rect([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
+    for mp in ann.get("manual_polygons", []) or []:
+        pts = mp.get("points") or mp.get("polygon")
+        if pts is not None and len(pts) >= 3:
+            fill(photo_to_rect(pts))
+    for q in (ann.get("texture_quads") or {}).values():
+        if isinstance(q, dict) and q.get("quad"):
+            fill(photo_to_rect(q["quad"]))
+    for e in (layout or {}).get("objects", []) or []:
+        poly = e.get("mask_polygon_world")
+        if poly is not None and len(poly) >= 3:
+            pa = np.asarray(poly, dtype=np.float64)
+            fill(np.stack([(pa[:, 0] + W / 2.0) * px_per_cm,
+                           (pa[:, 1] + D / 2.0) * px_per_cm], axis=1))
+        cx, cz = e.get("center_xz_cm", [0.0, 0.0])
+        corners = footprint_corners_world(cx, cz, float(e.get("width_cm", 0.0)),
+                                          float(e.get("depth_cm", 0.0)),
+                                          float(e.get("yaw_deg", 0.0)))
+        fill(np.stack([(corners[:, 0] + W / 2.0) * px_per_cm,
+                       (corners[:, 1] + D / 2.0) * px_per_cm], axis=1))
+
+    # 颜色补充：与桌面底色差异明显的高饱和/暗色物体像素（补漏框选、视差）。
+    # 只在桌面本身是低饱和浅色（实拍浅木/白桌）时使用；深色高饱和木纹（如合成场景）
+    # 会把整张桌面判成前景，此时只依赖检测/人工框/布局足迹的几何掩膜。
+    hsv = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2HSV)
+    sat, val = hsv[..., 1], hsv[..., 2]
+    sat_med = float(np.median(sat))
+    val_med = float(np.median(val))
+    if sat_med <= 90.0:
+        sat_thr = float(np.clip(sat_med + 45.0, 65.0, 120.0))
+        val_thr = float(np.clip(val_med - 95.0, 50.0, 130.0))
+        color_fg = ((sat > sat_thr) | (val < val_thr)).astype(np.uint8) * 255
+        min_area = max(30, int(round(80.0 * (px_per_cm / 8.0) ** 2)))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(color_fg, 8)
+        clean_fg = np.zeros_like(color_fg)
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] >= min_area:
+                clean_fg[labels == i] = 255
+        mask = np.maximum(mask, clean_fg)
+
+    k_close = max(3, int(round(2.4 * px_per_cm)) | 1)
+    k_dil = max(3, int(round(1.6 * px_per_cm)) | 1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k_close, k_close), np.uint8))
+    mask = cv2.dilate(mask, np.ones((k_dil, k_dil), np.uint8), iterations=1)
+    return mask
+
+
+def synthesize_clean_tabletop(rect_bgr: np.ndarray, layout: dict | None,
+                              annotations: dict | None, detections: list[dict] | None,
+                              H_img_to_world: np.ndarray | None, table_cm: list[float],
+                              px_per_cm: float) -> tuple[np.ndarray, np.ndarray, dict]:
+    """清除桌面纹理中的物体/阴影残影，重铺干净木纹（保留原木色照明渐变）。
+
+    TabletopGen 会先把物体从桌面图像里 inpaint 掉再作为桌纹理；这里针对俯拍校正图做
+    同样目的的处理：以检测/人工框/布局足迹生成物体掩膜，从最大干净木面样本提取高频
+    木纹并镜像平铺，低频照明用稳健多项式曲面拟合，避免大块 Telea 修补的塑料感。
+    返回 (cleaned_bgr, mask_u8, info)。
+    """
+    H, Wp = rect_bgr.shape[:2]
+    mask = build_tabletop_cleanup_mask(rect_bgr, layout, annotations, detections,
+                                       H_img_to_world, table_cm, px_per_cm)
+    info: dict = {"used": False, "mask_coverage": float((mask > 0).mean()) if mask.size else 0.0}
+    if not mask.any():
+        return rect_bgr, mask, info
+
+    clean = (mask == 0).astype(np.uint8)
+    edge = max(2, int(round(0.5 * px_per_cm)))
+    clean[:edge, :] = 0
+    clean[-edge:, :] = 0
+    clean[:, :edge] = 0
+    clean[:, -edge:] = 0
+    bx, by, bw, bh = _largest_clean_rectangle(clean)
+    min_w = max(24, int(round(8.0 * px_per_cm)))
+    min_h = max(16, int(round(6.0 * px_per_cm)))
+    if info["mask_coverage"] > 0.85 or bw < min_w or bh < min_h:
+        info["reason"] = "clean_wood_area_too_small"
+        return rect_bgr, mask, info
+
+    # ---- 1. 干净木面样本：取最大干净矩形中心，保留高频木纹 ----
+    margin = max(3, int(round(0.75 * px_per_cm)))
+    bw2, bh2 = max(8, bw - 2 * margin), max(8, bh - 2 * margin)
+    tw = min(bw2, max(min_w, int(round(37.5 * px_per_cm))))
+    th = min(bh2, max(min_h, int(round(18.75 * px_per_cm))))
+    x0 = bx + margin + (bw2 - tw) // 2
+    y0 = by + margin + (bh2 - th) // 2
+    patch = rect_bgr[y0:y0 + th, x0:x0 + tw].astype(np.float32)
+    patch_low = cv2.GaussianBlur(patch, (0, 0), max(8.0, 2.75 * px_per_cm))
+    grain = patch - patch_low
+    grain -= grain.mean(axis=(0, 1), keepdims=True)
+    tile = np.concatenate([grain, grain[:, ::-1]], axis=1)
+    tile = np.concatenate([tile, tile[::-1]], axis=0)
+    rep_y = H // tile.shape[0] + 2
+    rep_x = Wp // tile.shape[1] + 2
+    tiled = np.tile(tile, (rep_y, rep_x, 1))[:H, :Wp]
+
+    # ---- 2. 低频木色/照明：稳健多项式曲面（Huber 迭代重加权） ----
+    imgf = rect_bgr.astype(np.float32)
+    blur_sigma = 4.4 * px_per_cm
+    guide = cv2.GaussianBlur(imgf, (0, 0), blur_sigma)
+    valid = mask == 0
+    ys, xs = np.nonzero(valid)
+    stride = max(1, len(xs) // 60000)
+    ys_s, xs_s = ys[::stride], xs[::stride]
+    u = (xs_s / Wp) * 2.0 - 1.0
+    v = (ys_s / H) * 2.0 - 1.0
+
+    def design(a: np.ndarray, b: np.ndarray, deg: int = 4) -> np.ndarray:
+        cols = []
+        for d in range(deg + 1):
+            for i in range(d + 1):
+                cols.append((a ** i) * (b ** (d - i)))
+        return np.stack(cols, axis=1)
+
+    A = design(u, v)
+    Y = guide[ys_s, xs_s].astype(np.float64)
+    weights = np.ones(len(A), dtype=np.float64)
+    coef = None
+    for _ in range(3):
+        Aw = A * weights[:, None]
+        coef, *_ = np.linalg.lstsq(Aw, Y * weights[:, None], rcond=None)
+        resid = np.sqrt(((A @ coef - Y) ** 2).mean(axis=1))
+        scale = max(5.0, float(np.median(resid)))
+        weights = 1.0 / (1.0 + (resid / (2.0 * scale)) ** 2)
+    uu = (np.arange(Wp) / Wp) * 2.0 - 1.0
+    vv = (np.arange(H) / H) * 2.0 - 1.0
+    U = np.broadcast_to(uu[None, :], (H, Wp))
+    V = np.broadcast_to(vv[:, None], (H, Wp))
+    Af = design(U.reshape(-1), V.reshape(-1)).reshape(H, Wp, -1)
+    low = np.einsum("hwk,kc->hwc", Af, coef).astype(np.float32)
+    cleaned = np.clip(low + tiled, 0, 255).astype(np.uint8)
+
+    info.update({
+        "used": True,
+        "sample_rect_px": [int(x0), int(y0), int(tw), int(th)],
+        "largest_clean_rect_px": [int(bx), int(by), int(bw), int(bh)],
+        "mask_coverage": float((mask > 0).mean()),
+    })
+    return cleaned, mask, info

@@ -168,7 +168,8 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
                      annotations: dict[str, Any] | None, scene_input_dir: str | Path,
                      input_root: str | Path, camera_pose: dict[str, Any] | None = None,
                      view1_aspect: float | None = None,
-                     max_faces: int = MAX_FACES_DEFAULT) -> dict[str, Any]:
+                     max_faces: int = MAX_FACES_DEFAULT,
+                     desk_texture_bgr: np.ndarray | None = None) -> dict[str, Any]:
     """把布局结果导出为 Dandelion 场景目录。返回导出报告。"""
     annotations = annotations or {}
     output_dir = ensure_dir(output_dir)
@@ -207,7 +208,8 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     warnings: list[str] = []
 
     # ---------------- 桌体（00_desk） ----------------
-    desk_tex = rect_top_bgr
+    # desk_texture_bgr 为清除物体残影后的桌面木纹（run_pipeline 生成）；缺省回退原始校正图
+    desk_tex = desk_texture_bgr if desk_texture_bgr is not None else rect_top_bgr
     if desk_tex is None:
         desk_tex = None  # build_object 会用程序化木纹
     desk = build_object("desk", {"width": W, "depth": D, "thickness": T, "height": table_height},
