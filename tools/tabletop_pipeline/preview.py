@@ -1,4 +1,4 @@
-"""轻量软件光栅预览（带贴图 + 深度缓冲 + 阴影贴图 + Blinn-Phong 着色）。
+"""轻量软件光栅预览（带贴图 + 深度缓冲 + 阴影贴图 + PBR 着色）。
 
 用途：Dandelion 预编译版不解析 MTL 的 map_Kd，无法直观检查 B 部分导出的贴图效果；
 本模块直接读取场景目录的 metadata.json + OBJ/MTL/PNG，从场景相机渲染一张
@@ -8,16 +8,22 @@
 - SSAA 超采样抗锯齿（默认 2×2 渲染后用 INTER_AREA 下采样）；
 - 共享顶点法线插值的平滑着色（硬边重复顶点仍保持锐利棱线）；
 - 透视校正的双线性纹理采样；
-- 读取 MTL 的 Ks/Ns 做 Blinn-Phong 高光（主光 + 辅光 + 环境项）；
+- 线性光工作流 + 物理渲染着色（Cook-Torrance 微表面 BRDF）：贴图 / Kd 先由 sRGB
+  解码到线性空间，MTL 的 Ns 按 roughness = sqrt(2/(Ns+2)) 换算为 GGX 粗糙度，
+  Ks 作为正入射反射率 F0；镜面项为 GGX 法线分布 D × Smith-Schlick 遮蔽 G ×
+  Schlick 菲涅尔 F，漫反射按能量守恒乘 (1 - F)；直接光含暖白主光与冷色辅光；
 - 主光 Shadow Mapping 阴影贴图：正交光源相机 z-buffer 深度图 + PCSS
   （Percentage-Closer Soft Shadows）：遮挡物搜索 -> 相似三角形估计半影宽度 ->
   16 点 Vogel 圆盘旋转 PCF，实现近处接触硬、远处渐软的接触硬化软阴影；
 - 相机空间 G-buffer 半球 SSAO（Screen-Space Ambient Occlusion）：在法线半球内
-  12 点余弦加权采样并与深度图比较，做小半径高斯模糊后给接触面和夹缝加深环境光遮蔽；
+  12 点余弦加权采样并与深度图比较，做小半径高斯模糊后衰减环境 / 辅光等间接项
+  （直接主光由 Shadow Map 负责），给接触面和夹缝加深遮蔽；
 - 切空间 Bump Mapping：由贴图亮度构造归一化高度场梯度，经三角形 UV 推导切/副切线
   扰动着色法线，为木纹、书封、键盘等表面增加微观凹凸细节；
-- Schlick Fresnel + 解析棚拍环境反射：按 Ks/Ns 与掠射角为陶瓷、塑料、金属等
-  光滑表面叠加环境高光，改善轮廓边缘的高光层次。
+- 解析棚拍环境反射（Schlick Fresnel + 半球天光 / 地面渐变）：按 Ks/Ns 与掠射角
+  为陶瓷、塑料、金属等光滑表面叠加环境高光，改善轮廓边缘的高光层次；
+- ACES Filmic 色调映射（Narkowicz 2015 曲线拟合）+ sRGB 显示编码，让高光在肩部
+  柔和滚降而不是硬裁切。
 """
 from __future__ import annotations
 
@@ -100,6 +106,76 @@ def _load_material(scene_dir: Path, obj_path: Path) -> tuple[np.ndarray, np.ndar
     return kd, map_kd, ks, ns
 
 
+def _srgb_to_linear(c: np.ndarray) -> np.ndarray:
+    """sRGB 显示编码 -> 线性光（IEC 61966-2-1 分段 EOTF）。
+
+    贴图 / Kd 都是显示参考的 sRGB 值，必须在光照计算前解码到线性空间：
+    否则漫反射与高光叠加、能量守恒 (1-F) 和 ACES 色调映射的亮度关系都会失真。
+    """
+    c = np.asarray(c, dtype=np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((np.maximum(c, 0.0) + 0.055) / 1.055) ** 2.4)
+
+
+def _linear_to_srgb(c: np.ndarray) -> np.ndarray:
+    """线性光 -> sRGB 显示编码（色调映射之后输出到图像）。"""
+    c = np.clip(np.asarray(c, dtype=np.float64), 0.0, 1.0)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * (c ** (1.0 / 2.4)) - 0.055)
+
+
+def _aces_tonemap(x: np.ndarray) -> np.ndarray:
+    """Narkowicz 2015 的 ACES Filmic 近似曲线（S 形肩部，高光柔和压缩不硬裁切）。"""
+    x = np.asarray(x, dtype=np.float64)
+    a, b, c, d, e = 2.51, 0.03, 2.43, 0.59, 0.14
+    return np.clip((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0)
+
+
+def _phong_ns_to_ggx_roughness(ns: float) -> float:
+    """把 MTL 的 Blinn-Phong 高光指数 Ns 换算成 GGX 粗糙度。
+
+    参考 Filament / 实时 PBR 常用的等价换算 roughness = sqrt(2 / (Ns + 2))，
+    再限制到 [0.08, 0.95]：Ns=72 -> 0.16（接近镜面），Ns=12 -> 0.38（哑光）。
+    """
+    ns = max(float(ns), 0.0)
+    return float(np.clip(math.sqrt(2.0 / (ns + 2.0)), 0.08, 0.95))
+
+
+def _cook_torrance_specular(ndl: np.ndarray, ndv: np.ndarray, ndh: np.ndarray,
+                            vdh: np.ndarray, roughness: float, f0: np.ndarray
+                            ) -> tuple[np.ndarray, np.ndarray]:
+    """Cook-Torrance 微表面镜面项：GGX D × Smith-Schlick G × Schlick F。
+
+    参考 LearnOpenGL PBR Theory 与 glTF 2.0 的金属-粗糙度 BRDF 定义：
+      D_GGX(h) = a² / (π ((N·H)²(a²-1)+1)²), a = roughness²
+      G_Smith = G1(N·L) · G1(N·V), G1(x) = x / (x(1-k)+k), k = (r+1)²/8
+      F = F0 + (1-F0)(1 - V·H)^5
+      f_spec = D · G · F / (4 · N·L · N·V)
+    返回 (specular_brdf, F)。相比 Blinn-Phong 的 (N·H)^Ns，GGX 的高光长尾更接近
+    真实表面：粗糙材质高光宽而软、光滑材质高光集中并在掠射角按菲涅尔增强。
+    """
+    r = float(roughness)
+    a = max(r * r, 1e-6)
+    a2 = a * a
+    denom_d = ndh * ndh * (a2 - 1.0) + 1.0
+    d = a2 / (math.pi * denom_d * denom_d + 1e-12)
+    k = (r + 1.0) ** 2 / 8.0
+    g_l = ndl / (ndl * (1.0 - k) + k + 1e-12)
+    g_v = ndv / (ndv * (1.0 - k) + k + 1e-12)
+    f = f0[None, :] + (1.0 - f0[None, :]) * ((1.0 - np.clip(vdh, 0.0, 1.0)) ** 5)[:, None]
+    spec = (d * g_l * g_v)[:, None] * f / np.maximum(4.0 * ndl * ndv, 1e-6)[:, None]
+    return spec, f
+
+
+# 棚拍光照参数（RGB 线性光）：暖白主光 + 冷色辅光 + 半球天光 / 地面反弹
+_PBR_KEY_COLOR = np.array([1.00, 0.98, 0.94], dtype=np.float64)
+_PBR_FILL_COLOR = np.array([0.82, 0.90, 1.00], dtype=np.float64)
+_PBR_SKY_AMBIENT = np.array([0.55, 0.62, 0.74], dtype=np.float64)
+_PBR_GROUND_AMBIENT = np.array([0.30, 0.25, 0.20], dtype=np.float64)
+_PBR_KEY_INTENSITY = 1.9
+_PBR_FILL_INTENSITY = 0.55
+_PBR_AMBIENT_GAIN = 0.30
+_PBR_EXPOSURE = 0.74
+
+
 def _vertex_normals(Vw: np.ndarray, F: np.ndarray) -> np.ndarray:
     """按面积加权计算共享顶点法线：共享顶点网格做平滑着色，重复顶点保持硬边。"""
     N = np.zeros_like(Vw)
@@ -136,12 +212,12 @@ def _fresnel_environment_spec(n_shade: np.ndarray, vdir: np.ndarray,
                               shadow: np.ndarray | None = None,
                               light_dir: np.ndarray | None = None,
                               env_strength: float = 0.55) -> np.ndarray:
-    """Schlick Fresnel + 解析棚拍环境反射，返回 RGB [0,1] 的间接镜面辐射度。
+    """Schlick Fresnel + 解析棚拍环境反射，返回线性空间 RGB 间接镜面辐射度。
 
     参考 Schlick 1994 菲涅尔近似、Cornell CS4620 反射着色与 LearnOpenGL PBR
     的间接镜面思路：MTL 的 Ks 作为正入射反射率 F0，随视角掠射按
     F = F0 + (1-F0)(1 - N·V)^5 增大；反射方向采样上方冷白天光/下方暖色地面的
-    平滑环境梯度，并按 Ns 估计光泽度衰减。相比单一直接光 Blinn-Phong 高光，
+    平滑环境梯度，并按 Ns 估计光泽度衰减。相比单一直接光高光，
     这项环境高光能让陶瓷、玻璃、塑料和金属在轮廓处产生更自然的掠射反光。
     """
     n = np.asarray(n_shade, dtype=np.float64)
@@ -437,9 +513,11 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
     参考常见实时预览器的 SSAA（超采样抗锯齿）做法：先按 `supersample` 倍分辨率
     光栅化（2×2 超采样覆盖物体的锯齿边界），完成后用 INTER_AREA 盒式下采样；
     同时使用顶点法线插值的平滑着色与双线性纹理采样，避免曲面物体出现折面硬边；
-    并用平行主光 Shadow Map + PCSS 生成接触硬化的面积光软阴影，最后用相机空间
-    G-buffer 计算半球 SSAO 环境光遮蔽，让物体底部/夹缝接触感更真实。
-    着色阶段同时对贴图亮度做切空间 Bump Mapping，并叠加 Schlick Fresnel 环境反射。
+    着色在线性光空间完成（sRGB 贴图先解码），用 Cook-Torrance GGX 微表面 BRDF
+    计算主光 / 辅光与半球环境，叠加上下渐变的棚拍环境反射；并用平行主光
+    Shadow Map + PCSS 生成接触硬化的面积光软阴影，用相机空间 G-buffer 计算半球
+    SSAO 只衰减间接项，让物体底部/夹缝接触感更真实；最后统一做曝光、
+    ACES Filmic 色调映射与 sRGB 编码。着色阶段同时对贴图亮度做切空间 Bump Mapping。
     """
     sd = Path(scene_dir)
     meta_path = sd / "metadata.json"
@@ -504,7 +582,10 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
 
     shadow_ctx = _build_shadow_map(world_tris, light_dir, size=1024)
 
-    color_buf = np.full((Hr, Wr, 3), 242, dtype=np.uint8)
+    # 线性光工作流：先把直接光（主光）与间接项（辅光 + 半球环境 + 环境反射）分别累加到
+    # float32 线性缓冲，SSAO 只衰减间接项，最后统一做曝光 / ACES 色调映射 / sRGB 编码。
+    direct_buf = np.zeros((Hr, Wr, 3), dtype=np.float32)
+    indirect_buf = np.zeros((Hr, Wr, 3), dtype=np.float32)
     zbuf = np.full((Hr, Wr), -np.inf, dtype=np.float64)
     g_cam = np.zeros((Hr, Wr, 3), dtype=np.float32)
     g_nrm = np.zeros((Hr, Wr, 3), dtype=np.float32)
@@ -646,38 +727,63 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
             # 斜射表面使用稍大 bias（slope-scaled bias），避免掠射角自阴影 acne
             bias_scale = 1.0 + 1.4 * np.clip(1.0 - ndl_geom, 0.0, 1.0)
             shadow = _shadow_visibility(wpos, shadow_ctx, bias_scale=bias_scale)
-            diffuse = 0.28 + 0.58 * ndl * shadow + 0.14 * ndl_fill
+            # ---- 线性空间 PBR：albedo 由 sRGB 解码，Ks/Ns 换算为 F0 / GGX 粗糙度 ----
+            if tex_ok and tex_color is not None:
+                albedo = _srgb_to_linear(tex_color[:, ::-1].astype(np.float64) / 255.0)
+            else:
+                albedo = np.broadcast_to(
+                    _srgb_to_linear(np.clip(kd, 0.0, 1.0))[None, :], (len(ndl), 3))
+            ndv = np.clip(np.sum(n_shade * vdir, axis=1), 1e-4, 1.0)
             hvec = light_dir[None, :] + vdir
             hlen = np.linalg.norm(hvec, axis=1, keepdims=True)
             hvec = hvec / np.where(hlen < 1e-12, 1.0, hlen)
             ndh = np.clip(np.sum(n_shade * hvec, axis=1), 0.0, 1.0)
-            spec_strength = np.where(ndl > 0.02, 1.0, 0.0) * 0.85 * (0.2 + 0.8 * shadow)
-            spec = ks[None, :] * (ndh[:, None] ** ns) * spec_strength[:, None] * 255.0
-            # Schlick Fresnel 环境反射（RGB -> BGR 与纹理缓冲对齐）
-            env_spec = _fresnel_environment_spec(
+            vdh = np.clip(np.sum(vdir * hvec, axis=1), 0.0, 1.0)
+            rough = _phong_ns_to_ggx_roughness(ns)
+            f0 = np.clip(np.asarray(ks, dtype=np.float64).reshape(3), 0.02, 0.90)
+            spec_key, f_key = _cook_torrance_specular(ndl, ndv, ndh, vdh, rough, f0)
+            # 能量守恒漫反射：diffuse = albedo/π · (1 - F)
+            diff_key = albedo * (1.0 / math.pi) * (1.0 - f_key)
+            direct = ((diff_key + spec_key) * (ndl * shadow * _PBR_KEY_INTENSITY)[:, None]
+                      * _PBR_KEY_COLOR[None, :])
+            # 辅光：同一 BRDF，不加阴影，作为柔和冷色补光
+            hfill = fill_dir[None, :] + vdir
+            hflen = np.linalg.norm(hfill, axis=1, keepdims=True)
+            hfill = hfill / np.where(hflen < 1e-12, 1.0, hflen)
+            ndh_fill = np.clip(np.sum(n_shade * hfill, axis=1), 0.0, 1.0)
+            vdh_fill = np.clip(np.sum(vdir * hfill, axis=1), 0.0, 1.0)
+            spec_fill, f_fill = _cook_torrance_specular(ndl_fill, ndv, ndh_fill, vdh_fill, rough, f0)
+            diff_fill = albedo * (1.0 / math.pi) * (1.0 - f_fill)
+            fill_rad = ((diff_fill + spec_fill) * (ndl_fill * _PBR_FILL_INTENSITY)[:, None]
+                        * _PBR_FILL_COLOR[None, :])
+            # 半球环境光（天光 / 地面反弹），按法线 Y 平滑过渡
+            t_sky = np.clip(0.5 + 0.5 * n_shade[:, 1], 0.0, 1.0)
+            t_sky = t_sky * t_sky * (3.0 - 2.0 * t_sky)
+            amb_col = (_PBR_GROUND_AMBIENT[None, :] * (1.0 - t_sky[:, None]) +
+                       _PBR_SKY_AMBIENT[None, :] * t_sky[:, None])
+            amb_rad = albedo * amb_col * _PBR_AMBIENT_GAIN
+            # 解析棚拍环境反射（Schlick Fresnel，线性辐射度）
+            env_rad = _fresnel_environment_spec(
                 n_shade, vdir, ks, ns, shadow=shadow, light_dir=light_dir)
-            env_bgr = (np.clip(env_spec[:, ::-1], 0.0, 1.0) * 255.0).astype(np.float32)
-            if tex_ok and tex_color is not None:
-                colors = (tex_color * diffuse[:, None].astype(np.float32) +
-                          np.clip(spec, 0, 255).astype(np.float32) + env_bgr)
-            else:
-                base = (kd * 255.0).astype(np.float32)[None, :]
-                colors = (base * diffuse[:, None].astype(np.float32) +
-                          np.clip(spec, 0, 255).astype(np.float32) + env_bgr)
+            indirect = fill_rad + amb_rad + env_rad
             ys_idx, xs_idx = np.where(m2)
             yy_dst = y0 + ys_idx
             xx_dst = x0 + xs_idx
-            color_buf[yy_dst, xx_dst] = np.clip(colors, 0, 255).astype(np.uint8)
+            direct_buf[yy_dst, xx_dst] = direct.astype(np.float32)
+            indirect_buf[yy_dst, xx_dst] = indirect.astype(np.float32)
             g_cam[yy_dst, xx_dst] = ((wpos - pos) @ Rwc).astype(np.float32)
             g_nrm[yy_dst, xx_dst] = (nvec @ Rwc).astype(np.float32)
             sub_z[m2] = depth[m2]
 
     if ss > 1:
-        color_buf = cv2.resize(color_buf, (W, H), interpolation=cv2.INTER_AREA)
+        direct_s = cv2.resize(direct_buf, (W, H), interpolation=cv2.INTER_AREA)
+        indirect_s = cv2.resize(indirect_buf, (W, H), interpolation=cv2.INTER_AREA)
         g_cam_s = g_cam[ss // 2::ss, ss // 2::ss]
         g_nrm_s = g_nrm[ss // 2::ss, ss // 2::ss]
         zbuf_s = zbuf[ss // 2::ss, ss // 2::ss]
     else:
+        direct_s = direct_buf
+        indirect_s = indirect_buf
         g_cam_s = g_cam
         g_nrm_s = g_nrm
         zbuf_s = zbuf
@@ -686,7 +792,11 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                                   radius=0.30)
     occ = cv2.GaussianBlur(occ, (5, 5), 0.0)
     occ = np.where(valid_s, occ, 0.0)
-    shade = 1.0 - 0.50 * occ
-    color_buf = np.clip(color_buf.astype(np.float32) * shade[..., None], 0, 255).astype(np.uint8)
-    imwrite_unicode(out_path, color_buf)
+    # SSAO 只衰减间接项（环境 / 辅光 / 环境反射），直接主光由 Shadow Map 负责
+    ao = 1.0 - 0.65 * occ
+    lin = (direct_s.astype(np.float64) + indirect_s.astype(np.float64) * ao[..., None]) * _PBR_EXPOSURE
+    srgb = (_linear_to_srgb(_aces_tonemap(lin)) * 255.0).astype(np.float32)
+    out_bgr = np.full((H, W, 3), 242, dtype=np.uint8)
+    out_bgr[valid_s] = np.clip(srgb[valid_s][:, ::-1] + 0.5, 0.0, 255.0).astype(np.uint8)
+    imwrite_unicode(out_path, out_bgr)
     return True

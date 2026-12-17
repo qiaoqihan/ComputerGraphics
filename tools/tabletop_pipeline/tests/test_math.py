@@ -916,8 +916,8 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertLessEqual(abs(m["width_after"] - w), 0.4)
         self.assertLessEqual(abs(m["depth_after"] - d), 0.4)
 
-    def test_preview_blinn_phong_material(self):
-        """预览器读取 MTL 的 Ks/Ns 与贴图并完成 Blinn-Phong 着色渲染。"""
+    def test_preview_pbr_material(self):
+        """预览器读取 MTL 的 Ks/Ns 与贴图，在线性空间完成 PBR 着色渲染。"""
         import cv2
         from tabletop_pipeline.io_utils import imwrite_unicode
         from tabletop_pipeline.preview import _load_material, render_scene_preview
@@ -955,6 +955,50 @@ class TestAssetAndValidate(unittest.TestCase):
             # 中间像素应被橙色方块覆盖，背景为 242 灰
             self.assertLess(float(img[24, 32].mean()), 235.0)
             self.assertGreater(float(img[24, 32, 2]), float(img[24, 32, 0]))
+
+    def test_preview_srgb_linear_aces(self):
+        """线性光工作流：sRGB 往返一致，ACES 色调映射单调且肩部平滑压缩不溢出。"""
+        from tabletop_pipeline.preview import _aces_tonemap, _linear_to_srgb, _srgb_to_linear
+
+        srgb = np.array([0.0, 0.02, 0.25, 0.5, 0.75, 1.0])
+        rt = _linear_to_srgb(_srgb_to_linear(srgb))
+        self.assertTrue(np.allclose(rt, srgb, atol=1e-9))
+        # 中间调 0.5 sRGB 解码后约 0.214 线性
+        self.assertAlmostEqual(float(_srgb_to_linear(np.array(0.5))), 0.2140, delta=1e-3)
+        xs = np.array([0.0, 0.05, 0.18, 0.5, 1.0, 4.0, 20.0])
+        ys = _aces_tonemap(xs)
+        self.assertTrue(np.all((ys >= 0.0) & (ys <= 1.0)))
+        self.assertTrue(np.all(np.diff(ys) > 0.0))
+        self.assertAlmostEqual(float(ys[0]), 0.0, delta=1e-9)
+        # 高光肩部：x=1.0 处约 0.80（并未硬裁成 1），x=4.0 接近 1 但仍有层次
+        self.assertGreater(float(ys[3]), 0.55)
+        self.assertLess(float(ys[3]), 0.70)
+        self.assertGreater(float(ys[4]), 0.75)
+        self.assertLess(float(ys[4]), 0.90)
+        self.assertGreater(float(ys[5]), 0.93)
+        self.assertLess(float(ys[5]), 1.0)
+        self.assertAlmostEqual(float(ys[6]), 1.0, delta=1e-9)
+
+    def test_preview_cook_torrance_ggx(self):
+        """Cook-Torrance 微表面项：粗糙度换算单调，GGX 高光峰值随粗糙度下降，掠射菲涅尔增强。"""
+        from tabletop_pipeline.preview import _cook_torrance_specular, _phong_ns_to_ggx_roughness
+
+        self.assertLess(_phong_ns_to_ggx_roughness(72.0), _phong_ns_to_ggx_roughness(12.0))
+        self.assertGreaterEqual(_phong_ns_to_ggx_roughness(0.0), 0.08)
+        self.assertLessEqual(_phong_ns_to_ggx_roughness(1e6), 0.95)
+        f0 = np.array([0.2, 0.2, 0.2])
+        one = np.ones(1)
+        spec_smooth, _ = _cook_torrance_specular(one, one, one, one, 0.15, f0)
+        spec_rough, _ = _cook_torrance_specular(one, one, one, one, 0.70, f0)
+        self.assertGreater(float(spec_smooth.mean()), float(spec_rough.mean()) * 10.0)
+        # 掠射 V·H -> 菲涅尔增大
+        _, f_head = _cook_torrance_specular(one, one, one, one, 0.3, f0)
+        _, f_graze = _cook_torrance_specular(one, one, one, np.zeros(1), 0.3, f0)
+        self.assertGreater(float(f_graze.mean()), float(f_head.mean()))
+        # 背光 N·L=0 时镜面项必须为 0
+        spec_back, _ = _cook_torrance_specular(np.zeros(1), one, one, one, 0.3, f0)
+        self.assertEqual(float(spec_back.mean()), 0.0)
+        self.assertTrue(np.all(np.isfinite(spec_smooth)))
 
     def test_preview_shadow_map_pcf(self):
         """正交 Shadow Map + PCSS：遮挡物下方受影、远处受光，且带深度偏移。"""
