@@ -13,17 +13,17 @@
 | 俯拍桌面四角单应性校正 | `homography.py` | `top.jpg` 四角 → 桌面世界平面 (X,Z) cm；输出 `top_rectified.png` 与 H 矩阵 |
 | YOLOv8 检测/实例分割 | `detect.py` | 本地权重 `yolov8n-seg.pt`（优先）/`yolov8n.pt`；**默认 `imgsz=1280`**（`--imgsz` 可调），显著改善大俯拍图中显示器/键盘召回；COCO → 组内语义（如 `tv→monitor`、`potted plant→plant`）；分割 mask 多边形给真实轮廓（世界坐标 `mask_polygon_world` 还用于贴图背景修复） |
 | 人工交互补标 | `annotate.py` | 桌面四角、2D 框、**物体轮廓多边形（`poly`/`add-poly`，参考实例 mask 工作流）**、yaw、尺寸覆盖、纹理四边形（如屏幕）、相机验证点；交互点击 + 非交互命令行两种方式 |
-| 2D 框/轮廓 → 真实底面尺寸与朝向 | `layout.py` + `geometry.py` + `homography.py` + `silhouette_fit.py` | 单应映射；对有 yaw 的轴对齐框用 `A,B` 联立反解 OBB 长宽；yaw 四邻域归一化（width≥depth，局部 X 为长边）；**鼠标/椭圆等掩膜物体用轻量 DRO 思路的轮廓模板 IoU+边缘距离拟合**，抵抗局部遮挡造成的朝向/尺寸偏差 |
+| 2D 框/轮廓 → 真实底面尺寸与朝向 | `layout.py` + `geometry.py` + `homography.py` + `silhouette_fit.py` + `pose_render_fit.py` | 单应映射；对有 yaw 的轴对齐框用 `A,B` 联立反解 OBB 长宽；yaw 四邻域归一化（width≥depth，局部 X 为长边）；**鼠标/椭圆等掩膜物体用轻量 DRO 轮廓模板 IoU+边缘距离拟合**；**弯曲物体（香蕉）把实际程序化网格沿 +Y 正交投影为多连通轮廓再做 360° yaw 扫描**；**带 mask 多边形 + 顶视贴图的外部资产用俯视渲染-对比（轮廓 IoU+边缘 Chamfer+RGB 外观）精修 yaw/尺寸/中心** |
 | 贴地 / 堆叠 / 防碰撞 / 边界 | `layout.py` | `on_top_of` 递归求 base_y（移动支撑物带动上方物体）；SAT 分离轴 + 最小穿透轴推开（考虑边界可行性）；桌面边界夹取；**圆形瓶/杯按圆直径统一足迹，盆栽碰撞/贴边只用花盆底座（叶片可探出）** |
 | view1 相机对齐 | `camera.py` | 桌面四角 `solvePnP(IPPE)` 两解按重投影误差 + 相机在桌面上方 + +Z 侧选解；输出 Dandelion `main_camera`，含重投影误差、roll 误差、留出验证点误差 |
 | 规则物体程序化 OBJ/UV | `procedural.py` + `obj_writer.py` | desk（倒角桌板+4 腿）、laptop（倒角底座+边框屏幕+转轴）、book/phone/box/tissue_box（倒角盒体 + 分材质侧面 + 抽纸曲面）、mouse（超椭圆圆顶 + 滚轮）、**monitor（底座+立柱+倾斜屏；屏幕宽度按高度与 `screen_aspect` 推导，俯视足迹只表示底座）、keyboard（倒角底座+3D 键帽）、plant（圆台盆+盆土+15 片叶片）、banana（默认 2 根错位成串的月牙弯曲网格，`banana_count` 可调 1~4）、mug（内腔+杯口+把手）、vase（收颈翻口+内腔的旋转体花瓶）、drawer_box（三层橙色塑料抽屉柜：倒角柜体+独立前凸抽屉面板+白色横向把手，`drawer_count` 可调）**、cylinder/ellipsoid；带 Atlas 贴图/纯材质 |
 | 实拍照片裁图作为贴图 | `textures.py` | 顶面按 footprint 从校正俯视图裁切；**带实例 mask 时做边界带离群色剔除 + Telea inpaint + 核心色收敛（参考 TabletopGen 实例 mask 提取/遮挡修复）**；**无 mask 的人工补标裁剪用整张俯视图 k-means 桌面主色（Lab）清理边界连通木色背景并 inpaint**；屏幕等斜视面从照片按四边形透视裁切；侧面按物体类型生成书页切口/金属中框/渐变纹理 |
 | 桌面纹理去残影/重铺木纹 | `textures.py`（`build_tabletop_cleanup_mask` / `synthesize_clean_tabletop`）+ `run_pipeline.py` | 参考 TabletopGen 先把物体从桌面图移除再作为桌纹理的做法：把 YOLO mask、人工框/轮廓、`texture_quads`、布局足迹统一投影到校正俯视图生成物体掩膜（低饱和浅色桌面再叠加颜色补充兜住视差漏框）；取最大干净木面样本的高频木纹镜像平铺 + 稳健四次多项式拟合低频照明，消除桌面上的物体/阴影"照片残影"；有效干净木面不足时自动回退原图 |
-| 外部 OBJ 减面与归一化 | `asset_norm.py` | trimesh 读入（OBJ/GLB/PLY），Z-up 自动转 Y-up，可选 yaw 补偿；**带贴图资产用"最近表面点+重心坐标"UV 重投影保 UV 减面**；XZ 居中、底 y=0、长边定尺度 |
+| 外部 OBJ 减面与归一化 | `asset_norm.py` | trimesh 读入（OBJ/GLB/PLY），Z-up 自动转 Y-up，可选 yaw 补偿；**`up_axis:"AUTO"` 枚举 24 个 Y-up 右手旋转并按目标尺寸语义/薄物体规则自动轴对齐**；**带贴图资产用"最近表面点+重心坐标"UV 重投影保 UV 减面**；XZ 居中、底 y=0、长边定尺度 |
 | Dandelion 场景导出 | `export_scene.py` | `metadata.json`（`camera/main_camera/lights/groups`）+ `00_desk.obj/.mtl/_tex.png` + `01_xxx...`；1 单位 = 10 cm |
 | 过程可视化与定量报告 | `visualize.py` + `preview.py` + `run_pipeline.py` | 校正图、检测图、俯视布局图、相机重投影图、布局叠加图、验证点误差图、**图集贴图预览、带贴图的软件光栅预览图**；`camera_metrics.json/layout_report.json/validation.json` |
 | 场景自检 | `validate.py` | 按 Dandelion 源码加载逻辑检查 metadata、OBJ 网格名与 `objects_info` 键对应、材质名非 `DefaultMaterial`、`map_Kd` 贴图存在、四元数单位长度、布局碰撞等 |
-| 测试 | `tests/test_math.py`、`tests/make_synth_scene.py` | **17 项**数学/管线单测（含 UV 保真减面、mask/桌面主色贴图清理、**桌面纹理去残影木纹合成**、7 种新增程序化形状含 vase/drawer_box、圆形/盆栽碰撞足迹、人工轮廓优先级、轮廓拟合与遮挡掩膜 yaw 修正、monitor 屏幕/底座解耦）；合成两套场景端到端回归 |
+| 测试 | `tests/test_math.py`、`tests/make_synth_scene.py` | **20 项**数学/管线单测（含 UV 保真减面、mask/桌面主色贴图清理、**桌面纹理去残影木纹合成**、7 种新增程序化形状含 vase/drawer_box、圆形/盆栽碰撞足迹、人工轮廓优先级、轮廓拟合与遮挡掩膜 yaw 修正、**弯曲网格轮廓拟合**、**俯视渲染-对比旋转恢复**、**外部资产自动轴对齐**、monitor 屏幕/底座解耦）；合成两套场景端到端回归 |
 
 **模块依赖关系**：`run_pipeline → prepare（homography/detect/visualize）→ build（layout → textures/procedural/asset_norm → camera → export_scene → validate）`；`annotate` 独立读写 `annotations/<scene>.json`。
 
@@ -218,6 +218,8 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 - 优先级：人工 `manual_polygons`（按 id/label 匹配，来源 `manual_mask`）> 人工 `manual_boxes` > `detection_index` 指定 > YOLO 语义匹配（置信度最高、未占用）> `position_cm`/spec 兜底 > 桌面中心占位并标 `needs_review`。
 - 检测有 `mask_polygon` 时优先用 mask 轮廓；若足迹异常偏大（>0.9·W 或 ≤1 cm）则退回 bbox。人工轮廓与 YOLO mask 一样会写入 `mask_polygon_world`，直接传给贴图清理阶段，避免把相邻物体或桌面裁进顶面纹理。
 - **掩膜轮廓拟合（`silhouette_fit.py`，参考 TabletopGen DRO 的 silhouette IoU + 边缘距离损失）**：对 `mouse/ellipse/ellipsoid` 等可解析顶视轮廓的形状，在世界平面把程序化轮廓模板（鼠标超椭圆指数 2.6）栅格化，与实例掩膜计算 IoU 和轮廓点到目标边界的平均距离；以最小外接矩形与掩膜 PCA 长轴为两个 yaw 初值，由粗到细搜索 `(cx, cz, yaw, width, depth)`。仅在 IoU 提升 ≥0.004 时采用，结果写入 `layout_report.json` 的 `silhouette_fit`（before/after IoU、边缘距离、yaw、宽深），`measured_from` 追加 `+silhouette_fit`。
+- **实际网格正交投影轮廓拟合（TabletopGen DRO 渲染轮廓思路）**：`mesh_silhouette_contours` 把程序化/外部三角网格沿 +Y 正交投影取外轮廓（归一化到 [-0.5,0.5]，保留多连通分量）；`refine_mask_footprint(..., mesh_contours=...)` 对多轮廓栅格化评分，做全 360° 粗 yaw 扫描（8° 步长）与尺度 `[0.80, 1.15]`、中心精修。`layout.py` 对 `shape=="banana"` 且有 mask/人工轮廓时，用 `build_object` 构建双根香蕉**实际网格**（含 `banana_count` 与高度）提取轮廓后拟合；解析模板 mouse/ellipse 分支保持原行为并在指标中标记 `template: mesh|analytic`。
+- **俯视渲染-对比旋转估计（`pose_render_fit.py`，TabletopGen `estimate_rotation_single_obj` 的纯 numpy/cv2 轻量版）**：对外部资产且有 mask 多边形 + 校正俯视贴图，用正交俯视 z-buffer 光栅器渲染候选 yaw 的轮廓 mask 与 UV 贴图彩色图；损失 = 轮廓 IoU 惩罚 + 双向边缘 Chamfer（cm）+ 逐通道归一化 RGB L1 外观项，并自动探测贴图 v 轴翻转。360° 粗扫（15° 步长）NMS 保留最多 8 候选，对候选做贴图外观评分与局部 yaw（5°/2.5°/1°）、尺度、中心精修，仅当完整评分提升 ≥0.012 才写回 `center/width/depth/yaw`，结果写入布局条目的 `render_fit` 字段（`measured_from` 追加 `+render_fit`），不依赖 pytorch3d/LPIPS。
 - 贴地/堆叠：`base_y = max(支撑物 base_y + height)`（递归处理链；循环引用报 warning）；移动支撑物时子物体同步平移。
 - 防碰撞：桌面平面内 OBB-SAT 求最小穿透轴与深度；仅当两物体竖直区间重叠 >0.05 cm 才判碰撞（叠放自然豁免）。每次穿透 >0.02 cm 时沿最小穿透轴推开设 0.03 cm 间隙：若双方各退一半都会留在桌内则对称推开；否则只移动能留在桌内的一方；若双方都被边界卡住则不反复推挤，记录 warning 留给最终检查报告（防止“推开-边界夹回”死循环，最多 80 轮）。
 - **有效底座足迹（`collision_width_cm` / `collision_depth_cm`）**：圆形容器（`cylinder/mug/vase`）按圆直径统一 X/Z 足迹，`vase` 半径同时限制为 `min(0.5·min(width,depth), 0.58·height)`，避免人工框把圆瓶拉成扁矩形；程序化盆栽视觉叶展保持原尺寸，但防碰撞与桌面边界夹取只使用花盆底座（`0.60·min(width,depth)` 的方形足迹），叶片允许自然探出桌沿/与邻近物体轻微遮叠。布局报告与 build 报告均输出碰撞足迹。
@@ -259,7 +261,7 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 
 ### 7.6 外部资产（Tripo / 混元）减面与归一化
 
-- 读入 OBJ/GLB/PLY（trimesh）；`up_axis:"Z"` 时左乘 `[[1,0,0],[0,0,-1],[0,1,0]]` 转 Y-up；再绕 Y 旋转 `asset_yaw_offset_deg` 对齐“正面朝 +Z”。
+- 读入 OBJ/GLB/PLY（trimesh）；`up_axis:"Z"` 时左乘 `[[1,0,0],[0,0,-1],[0,1,0]]` 转 Y-up；`up_axis:"AUTO"` 时参考 TabletopGen `final_xy_alignment`：`enumerate_y_up_rotations` 枚举 24 个 Y-up 右手旋转（6 个向上轴 × 4 个绕 Y 朝向），若目标尺寸 `(width, depth, height)` 可用，则按语义匹配长/深/高轴（允许 X/Z 互换、不允许高度轴错配，并惩罚负轴翻转避免倒置）；无目标尺寸时薄物体（最大/最小轴比 >5）把最小轴朝上，否则保持 +Y 且 XZ 长边沿 X；结果在 `axis_alignment` 与布局/导出报告中记录。再绕 Y 旋转 `asset_yaw_offset_deg` 对齐“正面朝 +Z”。
 - 清理零面积面；若面数 > `max_faces`（默认 12000，spec 可覆盖）：
   - **带 UV/贴图资产**：`fast-simplification` 二次误差减面后，对每个新顶点在原表面找最近点（`scipy.spatial.cKDTree` 在“原顶点+面重心”上找 k=10 候选三角形，精确求最近点），用重心坐标插值原三角形 UV（`transfer_uv_barycentric`），**减面同时保住 UV 与贴图**；单元测试中 icosphere 5120→1200 面重构 UV 与解析球面 UV 的平均误差 < 0.02（实测 0.0015）。
   - 无贴图资产或显式 `allow_texture_drop_on_decimate: true`：走 trimesh 普通减面（允许丢 UV）。
@@ -323,6 +325,7 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 - 结果：8 物体 + 桌面导出，总面数 **5714**（桌面 92、显示器 108、键盘 714、鼠标 1032、纸巾盒 376、花瓶 960、香蕉 600（双根）、盆栽 1524、抽屉柜 308）；显示器/键盘/盆栽/香蕉/花瓶/抽屉柜均走专用程序化形状，鼠标/香蕉的 YOLO 实例 mask 参与顶面贴图去除桌面背景，人工补标的键盘/纸巾盒/抽屉柜/显示器也通过桌面主色清理去除木色背景；`validate_scene_dir` **PASS**（errors=0，warnings=2：`plant` 4.69 cm、`boxes` 2.15 cm 防碰撞位移；引入有效底座足迹前为 3 条、最大 12.08 cm，现花瓶 29.2×21.6 cm 被归一为 15.1×15.1 cm 且无位移，纸巾盒不再被连锁推挤）；无 view1 时正确使用兜底相机并提示，不伪造重投影误差。
 - **第五轮（参考 TabletopGen DRO/尺寸轴与实例 mask 工作流）优化结果**：① 鼠标签名 `yolo_seg(mouse)+silhouette_fit`，掩膜 IoU **0.916 → 0.949**、边缘距离 **0.198 → 0.149 cm**、yaw **78.10° → 84.97°**、足迹 12.16×7.62 → **11.84×7.22 cm**；② 显示器屏幕由原 21.0 cm 小方屏改为 34 cm 高、16:9 推导的 **50.8 cm 宽屏**，底座 19.7×18.6 cm 仍落在 21.9×21.1 cm 碰撞足迹内，`08_textured_preview.png` 显示器形态与真实照片一致；③ 新增人工轮廓多边形标注链路（`manual_polygons` 优先级高于人工框，并自动透传 `mask_polygon_world` 做贴图清理）。全部像素/输出以重建后的 `layout_report.json` 与过程图为准。
 - **第六轮（真实感/真实性细化）优化结果**：① 实拍叠盒由 `book` 改为 **`drawer_box`**（三层橙色抽屉+白色把手+实拍浅色顶板 `quad:boxes_top`），`boxes` 由 44 面变 308 面；纸巾盒顶面改用实拍 `quad:tissue_top` 并清理为干净白色顶面；② **桌面纹理去残影**：桌面贴图掩膜覆盖率 49.98%（`01c_desk_texture_mask.jpg`），从最大干净木面样本（300×99 px）重铺木纹并拟合原照明，`08_textured_preview.png` 中瓶底黑印、花盆绿斑、键盘/显示器照片残影消失；③ **香蕉默认双根成串**（300→600 面），与原照片的两根香蕉一致；④ 修正 `add_cylinder` 圆柱 UV 越界，花盆盆沿恢复赤陶色、盆土恢复深褐色（此前误采叶片绿色条纹）。布局位置/尺寸与第五轮一致，总面数 5414→**5714**，`validate_scene_dir` 仍 PASS（0 error / 2 warning）。
+- **第七轮（TabletopGen 核心范式升级）优化结果**：① **香蕉实际网格轮廓拟合**：`layout.py` 用双根香蕉程序化网格正交投影轮廓对 YOLO 实例 mask 做 360° yaw 扫描 + 尺度/中心精修，`measured_from="yolo_seg(banana)+silhouette_fit"`（`template=mesh`），mask IoU **0.441 → 0.5967**、边缘距离 **1.624 → 1.536 cm**，yaw **61.50° → -136.5°**，足迹由 19.40×12.30 → **22.18×13.97 cm**、中心 [-14.48,7.87] → [-15.08,7.12] cm，预览图中双香蕉弧形与照片俯视姿态一致；② **俯视渲染-对比旋转估计**：新增 `pose_render_fit.py`（轮廓+边缘+贴图外观损失、v 翻转自动判定），合成平板贴图测试真值 yaw 37°、初值 200°，恢复 **37.25°**，IoU 0.764→0.888、score 0.306→0.827（约 0.42 s），已接入外部资产布局路径；③ **外部资产自动轴对齐**：`asset_norm.py` 新增 24 个 Y-up 旋转枚举与目标尺寸语义匹配，合成盒体 [8,4,2]→目标 (10,6,3) 自动得 [8,2,4] 轴序且高度轴不误判；以上 3 项由新增单测覆盖。总面数仍 5714，`validate_scene_dir` 仍 PASS（0 error / 2 warning），两套合成场景重建仍 PASS（0 error / 0 warning）。
 - 该照片仅用于验证真实照片上的检测/分割/补标合并链路，非组内采集素材；且由于四角与补标框为目测估计，布局物体位置/尺寸不具精度意义。实测也暴露出高角度视差问题：把高物体整块框入会使平面 footprint 偏大（详见第 9 节）。
 
 ### Dandelion 2.0.0 预编译版实测（2026-12-17，外观增强后复测）
@@ -342,10 +345,10 @@ d = \frac{cB - sA}{c^2 - s^2},\qquad c=|\cos\theta|,\ s=|\sin\theta|
 ```powershell
 $env:PYTHONPATH = 'D:\Documents\ComputerGraphics\TabletopHW\tools'
 & 'D:\PythonSource\py312\python.exe' -m tabletop_pipeline.tests.test_math
-# Ran 17 tests ... OK
+# Ran 20 tests ... OK
 ```
 
-覆盖：yaw/四元数/ZYX 欧拉分解一致性、OBB-SAT、单应性与 rectified 像素往返、2D 框+yaw 反解尺寸、布局（堆叠/碰撞推开/边界夹取）、**人工轮廓优先于人工框 + 掩膜透传**、**带遮挡缺口的鼠标掩膜轮廓拟合（IoU 提升、yaw 更接近真值）**、**monitor 屏幕宽度按画幅推导与 screen_width_cm 覆盖**、solvePnP 重投影与留出验证点、外部带贴图 OBJ 归一化、**UV 保真减面（面数 5120→1200，表面最大偏差 < 0.2，解析球面 UV 平均误差 < 0.02）**、**mask 引导贴图清理与桌面主色背景清理**、**桌面纹理去残影清理（中心深色物体被木纹替换、边缘保持木色）**、**monitor/keyboard/plant/banana(双根)/mug/vase/drawer_box 形状面数/包围盒/UV/label 推断**、**圆形足迹归一与盆栽花盆底座碰撞足迹**、两套 demo 导出目录校验。合成场景可重生成：
+覆盖：yaw/四元数/ZYX 欧拉分解一致性、OBB-SAT、单应性与 rectified 像素往返、2D 框+yaw 反解尺寸、布局（堆叠/碰撞推开/边界夹取）、**人工轮廓优先于人工框 + 掩膜透传**、**带遮挡缺口的鼠标掩膜轮廓拟合（IoU 提升、yaw 更接近真值）**、**弯曲双根香蕉的网格正交投影轮廓拟合**、**贴图平板俯视渲染-对比旋转恢复（yaw 200°→37.25°）**、**外部资产自动轴对齐 24 旋转枚举**、**monitor 屏幕宽度按画幅推导与 screen_width_cm 覆盖**、solvePnP 重投影与留出验证点、外部带贴图 OBJ 归一化、**UV 保真减面（面数 5120→1200，表面最大偏差 < 0.2，解析球面 UV 平均误差 < 0.02）**、**mask 引导贴图清理与桌面主色背景清理**、**桌面纹理去残影清理（中心深色物体被木纹替换、边缘保持木色）**、**monitor/keyboard/plant/banana(双根)/mug/vase/drawer_box 形状面数/包围盒/UV/label 推断**、**圆形足迹归一与盆栽花盆底座碰撞足迹**、两套 demo 导出目录校验。合成场景可重生成：
 
 ```powershell
 & 'D:\PythonSource\py312\python.exe' tools\tabletop_pipeline\tests\make_synth_scene.py --out D:\Documents\ComputerGraphics\TabletopHW\demo

@@ -154,7 +154,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     spec_dir = spec_path.parent
     layout = solve_layout(spec, detections, ann, H, input_root=root / "01_采集与原始资产",
-                          spec_dir=spec_dir)
+                          spec_dir=spec_dir, rect_top_bgr=rect_top,
+                          table_px_per_cm=args.px_per_cm)
     save_json(wdir / "layout.json", layout)
 
     # 清除桌面纹理中的物体/阴影残影（TabletopGen 风格：先把物体从桌面图移除再贴回桌面）

@@ -636,6 +636,133 @@ class TestAssetAndValidate(unittest.TestCase):
         vm2 = np.array(mon2["mesh"].verts, dtype=np.float64)
         self.assertAlmostEqual(float(vm2[:, 0].max() - vm2[:, 0].min()), 60.0, delta=0.3)
 
+    def test_mesh_silhouette_fit_curved_banana(self):
+        """实际网格正交投影轮廓拟合：强弯曲双根香蕉的 yaw/尺寸恢复（TabletopGen 轮廓拟合思路）。"""
+        from tabletop_pipeline.geometry import OrientedFootprint, local_to_world_xz
+        from tabletop_pipeline.homography import oriented_rect_from_world_points
+        from tabletop_pipeline.procedural import build_object
+        from tabletop_pipeline.silhouette_fit import mesh_silhouette_contours, refine_mask_footprint
+
+        mesh = build_object("banana", {"width": 19.0, "depth": 12.0, "height": 4.0,
+                                       "banana_count": 2})["mesh"]
+        contours = mesh_silhouette_contours(mesh, res=160)
+        self.assertGreaterEqual(len(contours), 1)
+        true_yaw, w, d, cx, cz = 38.0, 19.0, 12.0, 10.0, -5.0
+        world_polys = []
+        for lc in contours:
+            lx = lc[:, 0] * w
+            lz = lc[:, 1] * d
+            world_polys.append(np.array([
+                local_to_world_xz(cx, cz, true_yaw, float(x), float(z))
+                for x, z in zip(lx, lz)
+            ], dtype=np.float64))
+        target = max(world_polys, key=lambda p: len(p))
+        rcx, rcz, rw, rd, ryaw = oriented_rect_from_world_points(target)
+        fp = OrientedFootprint(rcx, rcz, rw, rd, ryaw, source="mask")
+        res = refine_mask_footprint(fp, target, "banana", mesh_contours=contours)
+        self.assertIsNotNone(res)
+        m = res.metrics
+        self.assertEqual(m["template"], "mesh")
+        self.assertTrue(m["applied"])
+        self.assertGreater(m["iou_after"], 0.90)
+        self.assertGreater(m["iou_after"], m["iou_before"] + 0.15)
+        self.assertLessEqual(abs(m["yaw_after"] - true_yaw), 2.0)
+        self.assertLess(abs(m["yaw_after"] - true_yaw), abs(m["yaw_before"] - true_yaw))
+
+    def test_render_compare_recovers_textured_rotation(self):
+        """俯视渲染-对比（TabletopGen estimate_rotation_single_obj 轻量版）恢复贴图物体 yaw。"""
+        from tabletop_pipeline.pose_render_fit import (
+            RenderObservation,
+            fit_pose_render_compare,
+            prepare_render_mesh,
+            render_color_top,
+        )
+
+        # 4x4 顶面细分 + 四周侧壁的扁长方体，贴图左红右蓝+右上黄角（带朝向语义）
+        verts, uvs, faces = [], [], []
+
+        def add_vert(x, z, y, u, v):
+            verts.append((x, y, z))
+            uvs.append((u, v))
+            return len(verts) - 1
+
+        nx, nz = 4, 4
+        for j in range(nz):
+            for i in range(nx):
+                x0, x1 = -0.5 + i / nx, -0.5 + (i + 1) / nx
+                z0, z1 = -0.3 + j / nz * 0.6, -0.3 + (j + 1) / nz * 0.6
+                u0, u1 = i / nx, (i + 1) / nx
+                v0, v1 = j / nz, (j + 1) / nz
+                a = add_vert(x0, z0, 0.12, u0, v0)
+                b = add_vert(x1, z0, 0.12, u1, v0)
+                c = add_vert(x1, z1, 0.12, u1, v1)
+                d = add_vert(x0, z1, 0.12, u0, v1)
+                faces.extend([(a, b, c), (a, c, d)])
+        corners = [(-0.5, -0.3), (0.5, -0.3), (0.5, 0.3), (-0.5, 0.3)]
+        for k in range(4):
+            x0, z0 = corners[k]
+            x1, z1 = corners[(k + 1) % 4]
+            a = add_vert(x0, z0, 0.0, 0.0, 0.0)
+            b = add_vert(x1, z1, 0.0, 0.0, 0.0)
+            c = add_vert(x1, z1, 0.12, 0.0, 0.0)
+            d = add_vert(x0, z0, 0.12, 0.0, 0.0)
+            faces.extend([(a, b, c), (a, c, d)])
+        tex = np.zeros((32, 32, 3), dtype=np.uint8)
+        tex[:, :16] = (40, 40, 220)
+        tex[:, 16:] = (220, 80, 40)
+        tex[:12, 16:] = (30, 210, 240)
+        mesh = prepare_render_mesh(np.array(verts), np.array(faces), np.array(uvs), tex)
+
+        # 用同一正交俯视渲染器合成观测量（真值 yaw=37°，朝向与初始 200° 不同）
+        scratch = RenderObservation(mask=np.full((180, 220), 255, dtype=np.uint8), color_bgr=None,
+                                    ox=-5.0, oz=-4.0, px_per_cm=8.0)
+        true_yaw, cx0, cz0, w0 = 37.0, 8.0, 1.0, 12.0
+        obs_mask, obs_color = render_color_top(mesh, cx0, cz0, true_yaw, w0, scratch, flip_v=True)
+        self.assertGreater(int((obs_mask > 0).sum()), 2000)
+        obs = RenderObservation(mask=obs_mask.copy(), color_bgr=obs_color.copy(),
+                                ox=scratch.ox, oz=scratch.oz, px_per_cm=scratch.px_per_cm)
+        res = fit_pose_render_compare(mesh, obs, cx=8.5, cz=0.5, width=11.8, yaw_deg=200.0)
+        m = res.metrics
+        self.assertTrue(m["applied"])
+        self.assertTrue(m["texture_used"])
+        self.assertLessEqual(abs(res.yaw_deg - true_yaw), 2.5)
+        self.assertGreater(m["iou_after"], m["iou_before"] + 0.05)
+        self.assertGreater(m["score_after"], m["score_before"] + 0.1)
+        self.assertLess(m["appearance_after"], 0.5)
+
+    def test_auto_axis_alignment_external(self):
+        """外部资产自动轴对齐（TabletopGen final_xy_alignment）：Z-up 薄资产自动转为 Y-up 并长边沿 X。"""
+        import trimesh
+        from tabletop_pipeline.asset_norm import auto_align_mesh_axes, normalize_asset
+
+        # 8(x) x 4(y) x 2(z) 扁平盒（实际平躺、厚度在 Z 轴），目标尺寸 (10, 6, 3)
+        box = trimesh.creation.box(extents=[8.0, 4.0, 2.0])
+        V, info = auto_align_mesh_axes(np.asarray(box.vertices), (10.0, 6.0, 3.0))
+        self.assertTrue(info["changed"])
+        self.assertAlmostEqual(float(info["extents_after"][1]), 2.0, delta=1e-3)
+        self.assertAlmostEqual(float(info["extents_after"][0]), 8.0, delta=1e-3)
+        self.assertAlmostEqual(float(info["extents_after"][2]), 4.0, delta=1e-3)
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = td / "book.obj"
+            box.export(src)
+            res = normalize_asset(src, td / "out", "book", target_long_cm=10.0,
+                                  up_axis="AUTO", target_extents_cm=(10.0, 6.0, 3.0))
+            aa = res["axis_alignment"]
+            self.assertIsNotNone(aa)
+            self.assertTrue(aa["changed"])
+            # 长边缩放至 10cm：x=10, y=2.5, z=5
+            self.assertAlmostEqual(res["size_cm"][0], 10.0, delta=0.05)
+            self.assertAlmostEqual(res["size_cm"][1], 2.5, delta=0.05)
+            self.assertAlmostEqual(res["size_cm"][2], 5.0, delta=0.05)
+
+        # 无目标尺寸时的薄物体启发式：aspect=8 的薄板让最小轴朝上
+        thin = trimesh.creation.box(extents=[8.0, 4.0, 1.0])
+        _, info2 = auto_align_mesh_axes(np.asarray(thin.vertices), None)
+        self.assertTrue(info2["thin_object"])
+        self.assertAlmostEqual(float(info2["extents_after"][1]), 1.0, delta=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

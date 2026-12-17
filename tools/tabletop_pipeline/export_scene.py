@@ -326,14 +326,20 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
                 raise FileNotFoundError(f"{oid}: 外部资产不存在 {entry.get('asset_path')}")
             up_axis = spec_obj.get("up_axis", "Y")
             base_off = float(spec_obj.get("asset_yaw_offset_deg", 0.0))
-            info = inspect_asset_dims(asset_path, up_axis, base_off)
+            target_ext = None
+            if str(up_axis).upper() == "AUTO" and spec_obj.get("height_cm") is not None:
+                target_ext = (float(entry["width_cm"]), float(entry["depth_cm"]),
+                              float(spec_obj["height_cm"]))
+            info = inspect_asset_dims(asset_path, up_axis, base_off,
+                                      target_extents_cm=target_ext)
             ext = info["extents_raw"]
             total_off = base_off + (90.0 if ext[2] > ext[0] else 0.0)  # 让资产长边对齐局部 X
             allow_drop = bool(spec_obj.get("allow_texture_drop_on_decimate", False))
             mf = int(spec_obj.get("max_faces", max_faces))
             res = normalize_asset(asset_path, output_dir, name=mesh_name, target_long_cm=float(entry["width_cm"]),
                                   up_axis=up_axis, yaw_offset_deg=total_off, max_faces=mf,
-                                  allow_texture_drop_on_decimate=allow_drop, file_stem=stem)
+                                  allow_texture_drop_on_decimate=allow_drop, file_stem=stem,
+                                  target_extents_cm=target_ext)
             groups.append({
                 "filename": res["obj_file"],
                 "metadata": {"name": mesh_name,

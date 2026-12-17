@@ -28,6 +28,99 @@ UP_AXIS_MATRICES = {
 }
 
 
+def enumerate_y_up_rotations() -> list[np.ndarray]:
+    """枚举 24 个将某一坐标轴转到 +Y 的右手旋转矩阵（参考 final_xy_alignment 的轴对齐）。"""
+    mats: list[np.ndarray] = []
+    for y_axis in range(3):
+        for sy in (1.0, -1.0):
+            row_y = np.zeros(3)
+            row_y[y_axis] = sy
+            rem = [a for a in range(3) if a != y_axis]
+            for x_axis in rem:
+                for sx in (1.0, -1.0):
+                    row_x = np.zeros(3)
+                    row_x[x_axis] = sx
+                    row_z = np.cross(row_x, row_y)
+                    mats.append(np.stack([row_x, row_y, row_z], axis=0))
+    return mats
+
+
+def auto_align_mesh_axes(verts: np.ndarray, target_extents_cm: tuple[float, float, float] | None = None,
+                         min_aspect_for_thin: float = 5.0) -> tuple[np.ndarray, dict[str, Any]]:
+    """自动把网格对齐到“+Y 朝上、XZ 长边沿 +X”的标准坐标系。
+
+    对应 TabletopGen ``final_xy_alignment.py`` 的轴对齐思路并做了扩展：
+    - 有目标尺寸 (width, depth, height) 时，选使旋转后三轴包围尺寸与目标尺寸
+      最一致的旋转（含薄物体最小轴 -> Y、长轴 -> X 的处理）；
+    - 无目标尺寸时采用薄物体启发式（max/min > 5 时最小轴朝上），否则保持
+      原 Y 朝上并只确保 XZ 长边沿 X。
+    """
+    V = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
+    ext0 = V.max(axis=0) - V.min(axis=0)
+    ext0 = np.maximum(ext0, 1e-9)
+    thin = bool(float(ext0.max() / ext0.min()) > float(min_aspect_for_thin))
+    best_M: np.ndarray | None = None
+    best_loss = float("inf")
+    method = "target_extents_match" if target_extents_cm is not None else "thin_object_heuristic"
+    if target_extents_cm is not None:
+        tgt = np.asarray(target_extents_cm, dtype=np.float64).reshape(-1)
+        if tgt.size < 3:
+            tgt = None
+        else:
+            tgt = np.maximum(tgt[:3], 1e-6)
+    else:
+        tgt = None
+
+    for M in enumerate_y_up_rotations():
+        Vr = V @ M.T
+        e = Vr.max(axis=0) - Vr.min(axis=0)
+        e = np.maximum(e, 1e-9)
+        if tgt is not None:
+            # 目标尺寸语义为 (宽/局部X长边, 深/局部Z短边, 高/局部Y朝上)；
+            # 允许 X/Z 互换（平面内 90°），但不允许把高度轴误当成长/宽轴。
+            tw, td, th = float(tgt[0]), float(tgt[1]), float(tgt[2])
+            tw, td, th = max(tw, 1e-6), max(td, 1e-6), max(th, 1e-6)
+            l1 = (math.log(e[0] / tw) ** 2 + math.log(e[1] / th) ** 2
+                  + math.log(e[2] / td) ** 2) / 3.0
+            l2 = (math.log(e[2] / tw) ** 2 + math.log(e[1] / th) ** 2
+                  + math.log(e[0] / td) ** 2) / 3.0
+            loss = float(min(l1, l2))
+        else:
+            # 无目标尺寸：薄物体让最小轴朝上；其余保持 Y 轴不变并偏好 X 为长边
+            loss = 0.0
+            if thin and e[1] > 1.0001 * min(e[0], e[2]):
+                loss += 10.0 + float(e[1] / max(min(e[0], e[2]), 1e-9))
+            if e[0] + 1e-9 < e[2]:
+                loss += 0.5 + float(e[2] / max(e[0], 1e-9)) * 0.01
+            # 非薄物体优先保留原始 up 轴为 Y
+            if not thin and not np.allclose(M[1], np.array([0.0, 1.0, 0.0])):
+                loss += 0.2
+        # 平局打破：偏好 X 长于 Z（局部 +X 为长边）
+        if e[0] + 1e-9 < e[2]:
+            loss += 1e-4
+        # 朝向符号：优先正轴朝上/朝前，避免把直立物体判成倒置（上下翻转）
+        if float(np.sum(M[1])) < 0:
+            loss += 0.5
+        if float(np.sum(M[0])) < 0:
+            loss += 0.1
+        if loss < best_loss - 1e-12:
+            best_loss = loss
+            best_M = M
+    assert best_M is not None
+    V_out = V @ best_M.T
+    ext_out = V_out.max(axis=0) - V_out.min(axis=0)
+    info = {
+        "method": method,
+        "thin_object": thin,
+        "aspect_ratio": float(ext0.max() / ext0.min()),
+        "extents_before": [round(float(v), 4) for v in ext0],
+        "extents_after": [round(float(v), 4) for v in ext_out],
+        "rotation_matrix": [[round(float(v), 6) for v in row] for row in best_M],
+        "changed": bool(not np.allclose(best_M, np.eye(3))),
+    }
+    return V_out, info
+
+
 def _rotate_y(verts: np.ndarray, deg: float) -> np.ndarray:
     if abs(deg) < 1e-9:
         return verts
@@ -257,8 +350,12 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
                     yaw_offset_deg: float = 0.0, max_faces: int = 12000,
                     allow_texture_drop_on_decimate: bool = False,
                     write_mtl_map: bool = True,
-                    file_stem: str | None = None) -> dict[str, Any]:
-    """把外部资产归一化并写出到场景目录（OBJ/MTL/PNG，单位=Dandelion 单位）。"""
+                    file_stem: str | None = None,
+                    target_extents_cm: tuple[float, float, float] | None = None) -> dict[str, Any]:
+    """把外部资产归一化并写出到场景目录（OBJ/MTL/PNG，单位=Dandelion 单位）。
+
+    up_axis="auto" 时启用自动轴对齐（参考 TabletopGen final_xy_alignment）。
+    """
     import trimesh
 
     out_dir = ensure_dir(out_dir)
@@ -272,13 +369,22 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
     UV = None if UV is None else np.asarray(UV, dtype=np.float64).copy()
     tex_bgr, has_uv = _extract_texture(mesh)
 
-    # 1) 朝上轴转换
+    # 1) 朝上轴转换（支持 auto 自动轴对齐）
     key = (up_axis or "Y").upper()
-    M_up = UP_AXIS_MATRICES.get(key)
-    if M_up is None:
-        warnings.append(f"未知 up_axis={up_axis}，按 Y 朝上处理")
-        M_up = np.eye(3)
-    V = V @ M_up.T
+    axis_alignment: dict[str, Any] | None = None
+    if key == "AUTO":
+        V, axis_alignment = auto_align_mesh_axes(V, target_extents_cm)
+        if axis_alignment.get("changed"):
+            warnings.append(
+                "自动轴对齐：{0} (前 {1} -> 后 {2})".format(
+                    axis_alignment["method"], axis_alignment["extents_before"],
+                    axis_alignment["extents_after"]))
+    else:
+        M_up = UP_AXIS_MATRICES.get(key)
+        if M_up is None:
+            warnings.append(f"未知 up_axis={up_axis}，按 Y 朝上处理")
+            M_up = np.eye(3)
+        V = V @ M_up.T
     # 2) 绕 Y 轴朝向补偿
     V = _rotate_y(V, yaw_offset_deg)
 
@@ -390,17 +496,23 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
         "scale_cm_per_raw": scale_cm,
         "height_cm": round(size_cm[1], 3),
         "kd": [round(c, 4) for c in kd],
+        "axis_alignment": axis_alignment,
     }
 
 
 def inspect_asset_dims(src_path: str | Path, up_axis: str = "Y",
-                       yaw_offset_deg: float = 0.0) -> dict[str, Any]:
+                       yaw_offset_deg: float = 0.0,
+                       target_extents_cm: tuple[float, float, float] | None = None) -> dict[str, Any]:
     """不落盘，读取外部资产归一化后的尺寸比例（供布局阶段估算高度/占用）。"""
     mesh = load_mesh_any(src_path)
     V = np.asarray(mesh.vertices, dtype=np.float64)
     key = (up_axis or "Y").upper()
-    M_up = UP_AXIS_MATRICES.get(key, np.eye(3))
-    V = V @ M_up.T
+    axis_alignment: dict[str, Any] | None = None
+    if key == "AUTO":
+        V, axis_alignment = auto_align_mesh_axes(V, target_extents_cm)
+    else:
+        M_up = UP_AXIS_MATRICES.get(key, np.eye(3))
+        V = V @ M_up.T
     V = _rotate_y(V, yaw_offset_deg)
     ext = V.max(axis=0) - V.min(axis=0)
     long_raw = float(max(ext[0], ext[2], 1e-9))
@@ -409,4 +521,5 @@ def inspect_asset_dims(src_path: str | Path, up_axis: str = "Y",
         "aspect_height_over_long": float(ext[1] / long_raw),
         "long_axis_is_x": bool(ext[0] >= ext[2]),
         "aspect_x_over_z": float(ext[0] / max(ext[2], 1e-9)),
+        "axis_alignment": axis_alignment,
     }

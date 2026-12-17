@@ -1,15 +1,17 @@
-"""实例掩膜轮廓拟合（参考 TabletopGen DRO 的轮廓/边缘匹配思路）。
+"""实例掩膜轮廓拟合（参考 TabletopGen DRO 的渲染轮廓/边缘匹配思路）。
 
 TabletopGen 在旋转估计阶段用可微渲染得到物体轮廓，再与实例掩膜计算
 silhouette IoU 与边缘 Chamfer 距离来优化 yaw。本管线没有可微渲染器，
-但程序化物体的顶视轮廓可以解析生成，因此在桌面世界平面上对轮廓模板
-做由粗到细的位姿/尺寸搜索：
+但程序化物体的顶视轮廓可以解析生成，或直接把**实际程序化网格**沿 +Y
+正交投影提取俯视轮廓（与 TabletopGen 渲染实际 mesh 轮廓等价），然后在
+桌面世界平面上对轮廓模板做由粗到细的位姿/尺寸搜索：
 
     score = IoU(模板, 掩膜) - edge_weight * mean_boundary_distance_cm
 
-支持鼠标（超椭圆）与椭圆体等轴对称外形。相比 cv2.minAreaRect 直接由
-掩膜点集求外接矩形，轮廓模板匹配能抵抗掩膜局部遮挡/缺口造成的朝向与
-尺寸偏移；结果仍归一化为 width >= depth、yaw 属于 (-180, 180]。
+支持鼠标（超椭圆）与椭圆体等轴对称外形，也支持任意程序化形状（如双根
+香蕉）的网格投影轮廓。相比 cv2.minAreaRect 直接由掩膜点集求外接矩形，
+轮廓模板匹配能抵抗掩膜局部遮挡/缺口造成的朝向与尺寸偏移；结果仍归一化
+为 width >= depth、yaw 属于 (-180, 180]。
 """
 from __future__ import annotations
 
@@ -50,6 +52,45 @@ def template_polygon(shape: str, width: float, depth: float) -> np.ndarray | Non
     if shape in ("ellipse", "ellipsoid"):
         return ellipse_polygon(width, depth)
     return None
+
+
+def mesh_silhouette_contours(mesh: Any, res: int = 180, max_contours: int = 4) -> list[np.ndarray]:
+    """把程序化/外部三角网格沿 +Y 正交投影并提取俯视轮廓（TabletopGen 渲染轮廓的解析替代）。
+
+    返回局部归一化轮廓列表：坐标范围约 [-0.5, 0.5]，x 对应模板宽度，z 对应模板深度。
+    实际摆放时乘 (width, depth) 即可得到世界坐标轮廓。支持多连通分支（如多根香蕉）。
+    """
+    V = np.asarray(mesh.verts if hasattr(mesh, "verts") else mesh.vertices, dtype=np.float64)
+    F = np.asarray(mesh.faces, dtype=np.int64)
+    if V.ndim != 2 or V.shape[1] < 3 or F.ndim != 2 or len(F) == 0:
+        return []
+    xmin, xmax = float(V[:, 0].min()), float(V[:, 0].max())
+    zmin, zmax = float(V[:, 2].min()), float(V[:, 2].max())
+    if xmax - xmin < 1e-6 or zmax - zmin < 1e-6:
+        return []
+    res = int(max(64, res))
+    px = np.stack([(V[:, 0] - xmin) / (xmax - xmin) * (res - 1),
+                   (V[:, 2] - zmin) / (zmax - zmin) * (res - 1)], axis=1)
+    canvas = np.zeros((res, res), dtype=np.uint8)
+    for tri in F:
+        pts = np.round(px[tri]).astype(np.int32)
+        cv2.fillPoly(canvas, [pts], 255)
+    # 轻微闭运算填掉共享边栅格化产生的 1px 缝隙
+    kernel = np.ones((3, 3), np.uint8)
+    canvas = cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, kernel)
+    cnts, _ = cv2.findContours(canvas, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = max(4.0, 0.006 * res * res)
+    kept = [c for c in cnts if cv2.contourArea(c) >= min_area]
+    kept.sort(key=cv2.contourArea, reverse=True)
+    out: list[np.ndarray] = []
+    eps = max(0.8, res / 150.0)
+    for c in kept[:max_contours]:
+        c2 = cv2.approxPolyDP(c.astype(np.float32).reshape(-1, 1, 2), eps, True).reshape(-1, 2)
+        if len(c2) < 3:
+            continue
+        lc = np.stack([c2[:, 0] / (res - 1) - 0.5, c2[:, 1] / (res - 1) - 0.5], axis=1)
+        out.append(lc.astype(np.float64))
+    return out
 
 
 def _world_polygon(local_poly: np.ndarray, cx: float, cz: float, yaw_deg: float) -> np.ndarray:
@@ -97,19 +138,31 @@ class _RasterGrid:
                 cv2.fillPoly(canvas, [pts], 255)
         return canvas
 
-    def score_world_polygon(self, world_poly: np.ndarray, edge_weight: float) -> tuple[float, float, float]:
-        cand = self._fill([world_poly])
+    def score_world_polygons(self, world_polys: list[np.ndarray],
+                             edge_weight: float) -> tuple[float, float, float]:
+        """对单个或多个连通分量的世界轮廓计算 IoU 与边界 Chamfer 综合分。"""
+        polys = [np.asarray(p, dtype=np.float64).reshape(-1, 2) for p in world_polys]
+        polys = [p for p in polys if len(p) >= 3]
+        if not polys:
+            return -1.0, 0.0, 1e6
+        cand = self._fill(polys)
         inter = cv2.countNonZero(cv2.bitwise_and(self.target, cand))
         union = cv2.countNonZero(cv2.bitwise_or(self.target, cand))
         iou = float(inter) / float(union) if union > 0 else 0.0
         # 取模板轮廓顶点与相邻边中点，在目标边界距离场上采样；距离越小越贴合
-        pts = self.to_px(world_poly, as_int=False)
-        mids = 0.5 * (pts + np.roll(pts, -1, axis=0))
-        samples = np.vstack([pts, mids])
+        samples_list = []
+        for p in polys:
+            pts = self.to_px(p, as_int=False)
+            mids = 0.5 * (pts + np.roll(pts, -1, axis=0))
+            samples_list.append(np.vstack([pts, mids]))
+        samples = np.vstack(samples_list)
         xi = np.clip(np.round(samples[:, 0]).astype(np.int32), 0, self.w - 1)
         yi = np.clip(np.round(samples[:, 1]).astype(np.int32), 0, self.h - 1)
         edge_cm = float(self.edge_dt[yi, xi].mean()) / max(self.px_per_cm, 1e-6)
         return iou - float(edge_weight) * edge_cm, iou, edge_cm
+
+    def score_world_polygon(self, world_poly: np.ndarray, edge_weight: float) -> tuple[float, float, float]:
+        return self.score_world_polygons([world_poly], edge_weight)
 
     def pca_yaw_deg(self) -> float | None:
         """由掩膜二阶矩估计长轴方向（对局部遮挡较稳健，用作 yaw 搜索初值之一）。"""
@@ -134,13 +187,21 @@ class SilhouetteFitResult:
 
 def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | list,
                           shape: str, edge_weight: float = 0.02,
-                          min_iou_gain: float = 0.004) -> SilhouetteFitResult | None:
-    """用程序化轮廓模板细化掩膜物体的 (cx, cz, width, depth, yaw)。
+                          min_iou_gain: float = 0.004,
+                          mesh_contours: list[np.ndarray] | None = None,
+                          mesh_max_scale: float = 1.15) -> SilhouetteFitResult | None:
+    """用轮廓模板细化掩膜物体的 (cx, cz, width, depth, yaw)。
+
+    模板来源二选一：
+    - ``mesh_contours``：由实际程序化网格正交投影得到的归一化轮廓（TabletopGen
+      渲染实际 mesh 轮廓的轻量替代），支持任意形状与多连通分量；
+    - 内置解析模板（mouse / ellipse / ellipsoid）。
 
     返回 None 表示该形状不支持轮廓模板或掩膜无效；否则返回可能被更新后的
     OrientedFootprint 以及记录 before/after 指标的 dict。
     """
-    if shape not in SUPPORTED_SHAPES:
+    use_mesh = bool(mesh_contours)
+    if not use_mesh and shape not in SUPPORTED_SHAPES:
         return None
     poly = np.asarray(polygon_world, dtype=np.float64).reshape(-1, 2)
     if len(poly) < 3:
@@ -150,8 +211,12 @@ def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | lis
     cx0, cz0 = float(fp.cx), float(fp.cz)
     w0, d0 = max(0.5, float(fp.width)), max(0.5, float(fp.depth))
     yaw0 = float(fp.yaw_deg)
-    max_w, max_d = 1.35 * w0, 1.35 * d0
-    min_w, min_d = max(0.5, 0.72 * w0), max(0.5, 0.72 * d0)
+    if use_mesh:
+        max_factor, min_factor = float(mesh_max_scale), 0.80
+    else:
+        max_factor, min_factor = 1.35, 0.72
+    max_w, max_d = max_factor * w0, max_factor * d0
+    min_w, min_d = max(0.5, min_factor * w0), max(0.5, min_factor * d0)
     max_shift = max(1.5, 0.12 * max(w0, d0))
 
     def clamp_params(cx: float, cz: float, w: float, d: float, yaw: float):
@@ -163,10 +228,16 @@ def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | lis
 
     def evaluate(cx: float, cz: float, w: float, d: float, yaw: float) -> dict[str, Any]:
         cx, cz, w, d, yaw = clamp_params(cx, cz, w, d, yaw)
-        local = template_polygon(shape, w, d)
-        assert local is not None
-        world = _world_polygon(local, cx, cz, yaw)
-        score, iou, edge_cm = grid.score_world_polygon(world, edge_weight)
+        if use_mesh:
+            assert mesh_contours is not None
+            local_polys = [np.stack([lc[:, 0] * w, lc[:, 1] * d], axis=1)
+                           for lc in mesh_contours if len(lc) >= 3]
+        else:
+            local = template_polygon(shape, w, d)
+            assert local is not None
+            local_polys = [local]
+        world_polys = [_world_polygon(lp, cx, cz, yaw) for lp in local_polys]
+        score, iou, edge_cm = grid.score_world_polygons(world_polys, edge_weight)
         return {"cx": cx, "cz": cz, "w": w, "d": d, "yaw": yaw,
                 "score": score, "iou": iou, "edge_cm": edge_cm}
 
@@ -178,14 +249,20 @@ def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | lis
         if cand["score"] > best["score"] + 1e-6:
             best = cand
 
-    # 1) 粗搜 yaw：以外接矩形朝向与掩膜 PCA 长轴为两个初值，覆盖局部遮挡导致的偏差
-    yaw_centers = [yaw0]
-    pca_yaw = grid.pca_yaw_deg()
-    if pca_yaw is not None and abs(wrap_angle_deg(pca_yaw - yaw0)) > 1.0:
-        yaw_centers.append(pca_yaw)
-    for yc in yaw_centers:
-        for off in np.arange(-24.0, 24.1, 4.0):
-            consider(evaluate(best["cx"], best["cz"], best["w"], best["d"], yc + float(off)))
+    # 1) 粗搜 yaw：
+    #    - 网格轮廓带有明确朝向语义（如双根香蕉的弯曲方向），先做全 360° 粗扫；
+    #    - 解析模板轴对对称，只需以外接矩形朝向与掩膜 PCA 长轴为初值局部搜索。
+    if use_mesh:
+        for yaw_try in np.arange(-180.0, 180.0, 8.0):
+            consider(evaluate(cx0, cz0, w0, d0, float(yaw_try)))
+    else:
+        yaw_centers = [yaw0]
+        pca_yaw = grid.pca_yaw_deg()
+        if pca_yaw is not None and abs(wrap_angle_deg(pca_yaw - yaw0)) > 1.0:
+            yaw_centers.append(pca_yaw)
+        for yc in yaw_centers:
+            for off in np.arange(-24.0, 24.1, 4.0):
+                consider(evaluate(best["cx"], best["cz"], best["w"], best["d"], yc + float(off)))
 
     # 2) 粗搜宽高缩放（模板与掩膜轮廓形状匹配）
     for sw in (0.86, 0.93, 1.0, 1.075, 1.15):
@@ -226,6 +303,7 @@ def refine_mask_footprint(fp: OrientedFootprint, polygon_world: np.ndarray | lis
                                yaw_deg=float(yaw), source=fp.source) if applied else fp
     metrics = {
         "shape": shape,
+        "template": "mesh" if use_mesh else "analytic",
         "applied": applied,
         "iou_before": round(float(base["iou"]), 4),
         "iou_after": round(float(best["iou"]), 4),

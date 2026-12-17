@@ -28,9 +28,10 @@ from .homography import apply_homography, bbox_to_world_footprint, polygon_to_wo
 from .procedural import (
     DEFAULT_COLORS_RGB,
     DEFAULT_HEIGHTS_CM,
+    build_object,
     infer_shape,
 )
-from .silhouette_fit import refine_mask_footprint
+from .silhouette_fit import mesh_silhouette_contours, refine_mask_footprint
 
 # 物体标签别名（中文/英文/COCO 语义 -> 统一语义 match key）
 LABEL_ALIASES: dict[str, list[str]] = {
@@ -175,7 +176,9 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                  annotations: dict[str, Any] | None, H_img_to_world: np.ndarray,
                  input_root: str | Path, spec_dir: str | Path | None = None,
                  collision_eps_cm: float = 0.02, table_margin_cm: float = 0.4,
-                 max_iters: int = 80) -> dict[str, Any]:
+                 max_iters: int = 80,
+                 rect_top_bgr: np.ndarray | None = None,
+                 table_px_per_cm: float | None = None) -> dict[str, Any]:
     """核心布局求解，返回 layout.json 结构。"""
     annotations = annotations or {}
     input_root = Path(input_root)
@@ -231,6 +234,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         mask_polygon_world: list[list[float]] | None = None
         silhouette_poly_world: np.ndarray | None = None
         silhouette_fit_info: dict[str, Any] | None = None
+        render_fit_info: dict[str, Any] | None = None
 
         # 1) 人工轮廓标注优先（比 2D 框更贴合不规则形状，来源优先级最高）
         for k in (_norm(oid), _norm(label)):
@@ -316,11 +320,24 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 warnings.append(f"{oid}: 未匹配到检测/补标，也没有兜底数据，已放在中心占位（needs_review）")
 
         assert fp is not None
-        # 实例轮廓拟合（DRO 思路的轻量实现）：对鼠标/椭圆等形状，用 2D 轮廓模板
-        # 与掩膜做 IoU + 边缘距离搜索，修正局部遮挡造成的 yaw/包围尺寸偏差。
+        # 实例轮廓拟合（TabletopGen DRO 思路的轻量实现）：用程序化轮廓模板 /
+        # 实际网格正交投影轮廓与掩膜做 IoU + 边缘距离搜索，修正局部遮挡造成的
+        # yaw/包围尺寸偏差。香蕉为强弯曲/非对称形状，直接投影实际程序化网格轮廓。
         if silhouette_poly_world is not None and fp.source in ("mask", "manual_mask"):
+            mesh_contours = None
+            if shape == "banana":
+                try:
+                    h_hint = float(obj.get("height_cm") or DEFAULT_HEIGHTS_CM.get(shape, 10.0))
+                    built = build_object(shape, {
+                        "width": float(fp.width), "depth": float(fp.depth), "height": h_hint,
+                        "banana_count": int(obj.get("banana_count", 2)),
+                    })
+                    mesh_contours = mesh_silhouette_contours(built["mesh"], res=160)
+                except Exception:
+                    mesh_contours = None
             try:
-                fit_res = refine_mask_footprint(fp, silhouette_poly_world, shape)
+                fit_res = refine_mask_footprint(fp, silhouette_poly_world, shape,
+                                                mesh_contours=mesh_contours)
             except Exception:
                 fit_res = None
             if fit_res is not None:
@@ -389,14 +406,19 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         proc_dims: dict[str, float] = {}
         asset_info: dict[str, Any] | None = None
         asset_path = _resolve_model_path(obj, input_root, spec_dir) if external else None
+        target_ext = None
         if external:
             if asset_path is None:
                 warnings.append(f"{oid}: 找不到外部资产文件 model_file={obj.get('model_file')}，回退为程序化占位")
                 external = False
             else:
                 try:
-                    info = inspect_asset_dims(asset_path, obj.get("up_axis", "Y"),
-                                              float(obj.get("asset_yaw_offset_deg", 0.0)))
+                    up_axis = obj.get("up_axis", "Y")
+                    if str(up_axis).upper() == "AUTO" and obj.get("height_cm") is not None:
+                        target_ext = (float(fp.width), float(fp.depth), float(obj["height_cm"]))
+                    info = inspect_asset_dims(asset_path, up_axis,
+                                              float(obj.get("asset_yaw_offset_deg", 0.0)),
+                                              target_extents_cm=target_ext)
                     asset_info = info
                     h_est = info["aspect_height_over_long"] * fp.width
                     if obj.get("height_cm") is not None:
@@ -424,6 +446,33 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 fp.width = fp.depth = diameter
                 proc_dims["width"] = diameter
                 proc_dims["depth"] = diameter
+
+        # 外部资产 + 实例掩膜 + 校正俯视图：用 TabletopGen 风格渲染-对比细化 yaw/尺度/中心
+        if (external and asset_path is not None and silhouette_poly_world is not None
+                and rect_top_bgr is not None and table_px_per_cm is not None):
+            try:
+                from .pose_render_fit import (
+                    fit_pose_render_compare,
+                    make_render_observation,
+                    prepare_render_mesh_from_path,
+                )
+                obs = make_render_observation(silhouette_poly_world, rect_top_bgr,
+                                              table_cm, float(table_px_per_cm))
+                rmesh = prepare_render_mesh_from_path(
+                    asset_path, str(obj.get("up_axis", "Y")),
+                    float(obj.get("asset_yaw_offset_deg", 0.0)),
+                    target_extents_cm=target_ext)
+                fit_res = fit_pose_render_compare(rmesh, obs, float(fp.cx), float(fp.cz),
+                                                  float(fp.width), float(fp.yaw_deg))
+                render_fit_info = fit_res.metrics
+                if render_fit_info.get("applied"):
+                    fp.cx, fp.cz = float(fit_res.cx), float(fit_res.cz)
+                    fp.yaw_deg = float(fit_res.yaw_deg)
+                    fp.width = float(fit_res.width)
+                    fp.depth = max(0.5, float(fit_res.depth))
+                    measured_from += "+render_fit"
+            except Exception:
+                render_fit_info = None
 
         # 碰撞/边界使用的有效底座足迹：盆栽叶片可自然探出，只按花盆底座（约 0.60×最小叶展）参与碰撞与贴边
         if not external and shape == "plant":
@@ -454,6 +503,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             "footprint_source": fp.source,
             "measured_from": measured_from,
             "silhouette_fit": silhouette_fit_info,
+            "render_fit": render_fit_info,
             "mask_polygon_world": mask_polygon_world,
             "needs_review": bool(needs_review),
             "adjustments_cm": [0.0, 0.0],
