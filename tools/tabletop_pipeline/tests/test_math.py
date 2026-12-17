@@ -930,6 +930,33 @@ class TestAssetAndValidate(unittest.TestCase):
             self.assertLess(float(img[24, 32].mean()), 235.0)
             self.assertGreater(float(img[24, 32, 2]), float(img[24, 32, 0]))
 
+    def test_preview_shadow_map_pcf(self):
+        """正交 Shadow Map + 3×3 PCF：遮挡物下方受影、远处受光，且带深度偏移。"""
+        from tabletop_pipeline.preview import _build_shadow_map, _shadow_visibility
+
+        ldir = np.array([0.30, 1.0, 0.55], dtype=np.float64)
+        ldir /= np.linalg.norm(ldir)
+        # 受影面 y=0（10×10 桌面），遮挡板 y=1（3×3 正方形，中心在原点）
+        rec = np.array([
+            [[-5, 0, -5], [5, 0, -5], [5, 0, 5]],
+            [[-5, 0, -5], [5, 0, 5], [-5, 0, 5]],
+        ], dtype=np.float64)
+        occ = np.array([
+            [[-1.5, 1, -1.5], [1.5, 1, -1.5], [1.5, 1, 1.5]],
+            [[-1.5, 1, -1.5], [1.5, 1, 1.5], [-1.5, 1, 1.5]],
+        ], dtype=np.float64)
+        ctx = _build_shadow_map([rec, occ], ldir, size=256)
+        self.assertIsNotNone(ctx)
+        self.assertGreater(float(ctx["bias"]), 0.0)
+        # 遮挡板中心沿光线投到 y=0 的投影点
+        p_shadow = np.array([-ldir[0] / ldir[1], 0.0, -ldir[2] / ldir[1]])
+        p_lit = np.array([3.5, 0.0, 3.5])
+        vis = _shadow_visibility(np.stack([p_shadow, p_lit]), ctx)
+        self.assertLess(float(vis[0]), 0.25)
+        self.assertGreater(float(vis[1]), 0.9)
+        # 空几何返回 None
+        self.assertIsNone(_build_shadow_map([], ldir))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
