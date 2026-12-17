@@ -26,13 +26,137 @@ def rectify_top_and_save(top_path: str | Path, corners_px: np.ndarray | list,
     return rect, H, M
 
 
+def _fill_outside_mask(img_bgr: np.ndarray, clean_mask: np.ndarray,
+                       core_rgb: np.ndarray | tuple[float, ...],
+                       inpaint_radius: int = 5, feather: float = 1.5) -> np.ndarray:
+    """对 clean_mask 之外的区域：Telea inpaint 补全，远处收敛到物体核心色，再羽化融合。"""
+    h, w = img_bgr.shape[:2]
+    inpainted = cv2.inpaint(img_bgr, cv2.bitwise_not(clean_mask), inpaint_radius, cv2.INPAINT_TELEA)
+    dist_out = cv2.distanceTransform(255 - clean_mask, cv2.DIST_L2, 5)
+    far = np.clip(dist_out / max(8.0, 0.06 * min(w, h)), 0.0, 1.0)[..., None]
+    core_arr = np.asarray(core_rgb, dtype=np.float32)[None, None, :]
+    inpainted = np.clip(inpainted.astype(np.float32) * (1.0 - far) + core_arr * far,
+                        0, 255).astype(np.uint8)
+    soft = cv2.GaussianBlur(clean_mask, (0, 0), feather).astype(np.float32) / 255.0
+    soft = np.clip(soft, 0.0, 1.0)[..., None]
+    return np.clip(img_bgr.astype(np.float32) * soft + inpainted.astype(np.float32) * (1.0 - soft),
+                   0, 255).astype(np.uint8)
+
+
+def clean_uniform_border_background(img_bgr: np.ndarray, border_frac: float = 0.06,
+                                    uniform_tol: float = 22.0, center_min_diff: float = 38.0
+                                    ) -> tuple[np.ndarray, bool]:
+    """无实例 mask 时的保守背景清理（用于人工补标裁剪）。
+
+    只有当图像外圈颜色足够均匀（纯色桌面），且中心区域与该边框色差异明显时，
+    才把与边界连通的同色像素视为背景并用 inpaint 替换为物体主色；对满幅纹理
+    （如合成场景正好铺满 footprint 的物体顶面）会自动跳过，不会误伤。
+    """
+    h, w = img_bgr.shape[:2]
+    if h < 16 or w < 16:
+        return img_bgr, False
+    bw = max(2, int(round(min(h, w) * border_frac)))
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[:bw, :] = True
+    border_mask[-bw:, :] = True
+    border_mask[:, :bw] = True
+    border_mask[:, -bw:] = True
+    bp = img_bgr[border_mask].astype(np.float32)
+    med = np.median(bp, axis=0)
+    bdist = np.linalg.norm(bp - med[None, :], axis=1)
+    if float(np.percentile(bdist, 75)) > uniform_tol:
+        return img_bgr, False
+    q = max(1, min(h, w) // 4)
+    center = img_bgr[q:h - q, q:w - q].astype(np.float32).reshape(-1, 3)
+    if center.size == 0 or float(np.median(np.linalg.norm(center - med[None, :], axis=1))) < center_min_diff:
+        return img_bgr, False
+    dist_all = np.linalg.norm(img_bgr.astype(np.float32) - med[None, None, :], axis=2)
+    bg_thr = max(30.0, float(np.percentile(bdist, 95)) + 16.0)
+    bg = (dist_all < bg_thr).astype(np.uint8) * 255
+    num, labels = cv2.connectedComponents(bg, connectivity=4)
+    edge = np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+    edge_labels = [int(v) for v in np.unique(edge) if int(v) != 0]
+    if not edge_labels:
+        return img_bgr, False
+    border_bg = np.isin(labels, edge_labels)
+    fg = ~border_bg
+    coverage = float(fg.mean())
+    if coverage < 0.06 or coverage > 0.97:
+        return img_bgr, False
+    clean = fg.astype(np.uint8) * 255
+    clean = cv2.erode(clean, np.ones((3, 3), np.uint8), iterations=1)
+    if int((clean > 127).sum()) < 32:
+        return img_bgr, False
+    k_core = max(5, int(round(0.08 * min(w, h))) | 1)
+    core = cv2.erode(clean, np.ones((k_core, k_core), np.uint8), iterations=1)
+    ref = core if int((core > 127).sum()) >= 16 else clean
+    core_rgb = img_bgr[ref > 127].mean(axis=0).astype(np.float32)
+    return _fill_outside_mask(img_bgr, clean, core_rgb, feather=1.5), True
+
+
+def estimate_table_background_lab(rect_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+    """用 k-means 找到校正俯视图中占比最大的主色（桌面木色），返回 Lab 中心与容差。"""
+    h, w = rect_bgr.shape[:2]
+    sw = 160
+    sh = max(1, int(round(sw * h / max(1, w))))
+    small = cv2.resize(rect_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32).reshape(-1, 3)
+    k = min(3, max(1, len(lab)))
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5)
+    cv2.setRNGSeed(0)
+    _, labels, centers = cv2.kmeans(lab, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+    labels = labels.ravel()
+    counts = [int((labels == i).sum()) for i in range(k)]
+    idx = int(np.argmax(counts))
+    center = centers[idx].astype(np.float32)
+    d = np.linalg.norm(lab[labels == idx] - center[None, :], axis=1)
+    tol = float(np.clip(np.percentile(d, 90) * 1.6, 22.0, 36.0))
+    return center, tol
+
+
+def clean_table_background(img_bgr: np.ndarray, bg_lab: np.ndarray, tol: float,
+                           min_coverage: float = 0.20, max_coverage: float = 0.94
+                           ) -> tuple[np.ndarray, bool]:
+    """按整张俯视图的桌面背景色，清理人工补标裁剪里与裁剪边界连通的桌面像素。
+
+    与实例 mask 清理不同，这里不需要 YOLO mask：只要像素颜色接近桌面主色且与
+    裁剪边界连通就判为背景；物体内部颜色接近桌面的区域（不连通）会被保留。
+    """
+    h, w = img_bgr.shape[:2]
+    if h < 16 or w < 16:
+        return img_bgr, False
+    img_lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    de = np.linalg.norm(img_lab - bg_lab[None, None, :], axis=2)
+    cand = (de < tol).astype(np.uint8) * 255
+    num, labels = cv2.connectedComponents(cand, connectivity=4)
+    edge = np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+    edge_labels = [int(v) for v in np.unique(edge) if int(v) != 0]
+    if not edge_labels:
+        return img_bgr, False
+    border_bg = np.isin(labels, edge_labels)
+    fg = ~border_bg
+    coverage = float(fg.mean())
+    if coverage < min_coverage or coverage > max_coverage:
+        return img_bgr, False
+    clean = fg.astype(np.uint8) * 255
+    clean = cv2.erode(clean, np.ones((3, 3), np.uint8), iterations=1)
+    if int((clean > 127).sum()) < 64:
+        return img_bgr, False
+    k_core = max(5, int(round(0.08 * min(w, h))) | 1)
+    core = cv2.erode(clean, np.ones((k_core, k_core), np.uint8), iterations=1)
+    ref = core if int((core > 127).sum()) >= 16 else clean
+    core_rgb = img_bgr[ref > 127].mean(axis=0).astype(np.float32)
+    return _fill_outside_mask(img_bgr, clean, core_rgb, feather=1.5), True
+
+
 def crop_oriented_top_texture(rect_bgr: np.ndarray, footprint: OrientedFootprint,
                               table_cm: list[float], px_per_cm: float,
                               out_size: tuple[int, int] = (512, 512),
                               inset_ratio: float = 0.03,
                               out_path: str | Path | None = None,
                               mask_polygon_world: np.ndarray | list | None = None,
-                              mask_inpaint: bool = True) -> np.ndarray:
+                              mask_inpaint: bool = True,
+                              clean_table_bg: bool = True) -> np.ndarray:
     """从校正后的俯视图裁出物体的顶面纹理（按 footprint 的朝向旋转）。
 
     局部矩形角点顺序 (-x,-z),(-x,+z),(+x,+z),(+x,-z) 分别对应纹理图像的
@@ -89,20 +213,17 @@ def crop_oriented_top_texture(rect_bgr: np.ndarray, footprint: OrientedFootprint
             clean = cv2.erode(clean, np.ones((3, 3), np.uint8), iterations=1)
             if int((clean > 127).sum()) >= 32:
                 if mask_inpaint:
-                    inpainted = cv2.inpaint(out, cv2.bitwise_not(clean), 5, cv2.INPAINT_TELEA)
-                    # 远离物体边界的大块空白（框角/背景）逐渐收敛到物体核心均值色，
-                    # 避免 Telea 从边界少数杂色像素（如手指/阴影）向外拖出脏色带。
-                    dist_out = cv2.distanceTransform(255 - clean, cv2.DIST_L2, 5)
-                    far = np.clip(dist_out / max(8.0, 0.06 * min(w, h)), 0.0, 1.0)[..., None]
-                    inpainted = np.clip(inpainted.astype(np.float32) * (1.0 - far)
-                                        + core_rgb[None, None, :] * far, 0, 255).astype(np.uint8)
-                    soft = cv2.GaussianBlur(clean, (0, 0), 1.5).astype(np.float32) / 255.0
-                    soft = np.clip(soft, 0.0, 1.0)[..., None]
-                    out = np.clip(out.astype(np.float32) * soft
-                                  + inpainted.astype(np.float32) * (1.0 - soft),
-                                  0, 255).astype(np.uint8)
+                    out = _fill_outside_mask(out, clean, core_rgb, inpaint_radius=5, feather=1.5)
                 else:
                     out = cv2.bitwise_and(out, out, mask=clean)
+
+    # 人工补标/无 mask 裁剪：用整张俯视图的桌面主色清理边界连通的桌面像素
+    if clean_table_bg:
+        bg_lab, bg_tol = estimate_table_background_lab(rect_bgr)
+        out, table_cleaned = clean_table_background(out, bg_lab, bg_tol)
+        if not table_cleaned:
+            # 兜底：若外圈本身就是均匀纯色背景则保守清理
+            out, _border_cleaned = clean_uniform_border_background(out)
 
     if out_path is not None:
         imwrite_unicode(out_path, out)

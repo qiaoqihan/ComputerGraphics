@@ -134,7 +134,7 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
         h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(shape, DEFAULT_HEIGHTS_CM["default"]))
         dims["height"] = h
         return h, dims
-    if shape in ("cylinder", "mug"):
+    if shape in ("cylinder", "mug", "vase"):
         r = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 9.5))
         dims.update({"radius": width / 2.0, "height": r})
         return r, dims

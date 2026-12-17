@@ -7,9 +7,10 @@
 - mouse  : 超椭圆平面轮廓 + 圆顶 + 独立滚轮
 - monitor: 底座 + 支架立柱 + 倾斜屏幕面板（边框/背板/屏幕贴图）
 - keyboard: 倒角底座 + 与纹理网格对齐的 3D 键帽
-- plant  : 圆台花盆 + 盆土 + 11 片双面拱形叶片
+- plant  : 圆台花盆 + 盆土 + 15 片双面拱形叶片（外层舒展 + 内层直立）
 - banana : 月牙形弯曲管道网格（沿长度方向截面渐变）
 - mug    : 带内腔/杯口厚度/圆弧把手的马克杯
+- vase   : 旋转体花瓶/瓶子（收颈、翻口、内腔与釉面纹理）
 - cylinder / ellipsoid : 平滑着色，纯材质（用于程序化兜底的杯子/花瓶等）
 
 所有 UV 以图像约定（u 向右，v 向下）记录在 ProcMesh.uvs 中，写 OBJ 时统一翻转 v。
@@ -178,25 +179,67 @@ def make_keyboard_texture(size: tuple[int, int] = (512, 512), full: bool = False
 
 
 def make_default_screen_texture(size: tuple[int, int] = (512, 512)) -> np.ndarray:
-    """默认屏幕纹理（深色桌面渐变 + 简化窗口/图标）。"""
+    """默认屏幕纹理（深蓝渐变壁纸 + 顶部状态栏 + 柔光高光 + 简化应用窗口/任务栏）。"""
     w, h = size
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    t = yy / max(h - 1, 1)
-    r = (24 + 26 * t).astype(np.int32)
-    g = (32 + 30 * t).astype(np.int32)
-    b = (52 + 38 * t).astype(np.int32)
-    img = np.stack([b, g, r], axis=-1).astype(np.uint8)
-    # 顶部状态栏
-    cv2.rectangle(img, (0, 0), (w, int(h * 0.055)), (38, 34, 30), -1)
-    # 两个简化窗口
-    cv2.rectangle(img, (int(w * 0.10), int(h * 0.18)), (int(w * 0.55), int(h * 0.60)), (70, 68, 64), -1)
-    cv2.rectangle(img, (int(w * 0.10), int(h * 0.18)), (int(w * 0.55), int(h * 0.24)), (96, 92, 88), -1)
-    cv2.rectangle(img, (int(w * 0.58), int(h * 0.28)), (int(w * 0.90), int(h * 0.78)), (58, 72, 92), -1)
+    nx = xx / max(w - 1, 1)
+    ny = yy / max(h - 1, 1)
+    t = np.clip(0.65 * nx + 0.35 * ny, 0.0, 1.0)
+    r = 16.0 + 42.0 * t ** 1.2
+    g = 26.0 + 34.0 * (1.0 - 0.5 * t) + 22.0 * np.sin(math.pi * t)
+    b = 52.0 + 68.0 * (1.0 - 0.45 * t)
+    img = np.stack([b, g, r], axis=-1).astype(np.float32)
+    # 左上柔和壁纸光晕 + 斜向屏幕反光带
+    glow = np.exp(-(((nx - 0.25) ** 2) / (2 * 0.25 ** 2) + ((ny - 0.30) ** 2) / (2 * 0.23 ** 2)))
+    img += glow[..., None] * np.array([44.0, 58.0, 46.0], dtype=np.float32)
+    streak = np.exp(-((0.72 * nx + 0.68 * ny - 0.78) ** 2) / (2 * 0.022 ** 2)) * 0.09
+    img += streak[..., None] * 255.0
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    # 顶部状态栏（半透明深色）
+    bar = img.copy()
+    cv2.rectangle(bar, (0, 0), (w, max(2, int(h * 0.052))), (24, 22, 20), -1)
+    img = cv2.addWeighted(bar, 0.55, img, 0.45, 0)
+    # 简化应用窗口：阴影 + 圆角白底 + 标题栏 + 侧栏 + 文本行
+    wx0, wy0, wx1, wy1 = int(w * 0.12), int(h * 0.16), int(w * 0.72), int(h * 0.72)
+    cv2.rectangle(img, (wx0 + 8, wy0 + 8), (wx1 + 8, wy1 + 8), (12, 14, 20), -1)
+    cv2.rectangle(img, (wx0, wy0), (wx1, wy1), (238, 240, 244), -1)
+    cv2.rectangle(img, (wx0, wy0), (wx1, wy0 + max(4, int(h * 0.052))), (212, 216, 224), -1)
+    for i, col in enumerate([(88, 88, 230), (98, 190, 238), (112, 190, 112)]):  # BGR 三色圆点
+        cv2.circle(img, (wx0 + int(w * 0.022) + i * int(w * 0.028), wy0 + int(h * 0.026)),
+                   max(2, int(w * 0.007)), col, -1, cv2.LINE_AA)
+    side_x1 = wx0 + int((wx1 - wx0) * 0.26)
+    cv2.rectangle(img, (wx0, wy0 + int(h * 0.052)), (side_x1, wy1), (222, 226, 234), -1)
+    for i in range(6):
+        yy0 = wy0 + int(h * 0.085) + i * int(h * 0.048)
+        col = (168, 178, 194) if i else (116, 130, 148)
+        cv2.rectangle(img, (wx0 + int(w * 0.022), yy0), (side_x1 - int(w * 0.02), yy0 + max(2, int(h * 0.014))),
+                      col, -1)
+    # 主内容区：小图表卡片 + 文本行
+    cv2.rectangle(img, (side_x1 + int(w * 0.03), wy0 + int(h * 0.09)),
+                  (wx1 - int(w * 0.035), wy0 + int(h * 0.34)), (166, 142, 110), -1)
+    cv2.rectangle(img, (side_x1 + int(w * 0.055), wy0 + int(h * 0.20)),
+                  (side_x1 + int(w * 0.16), wy0 + int(h * 0.315)), (96, 168, 224), -1)
+    cv2.rectangle(img, (side_x1 + int(w * 0.18), wy0 + int(h * 0.25)),
+                  (side_x1 + int(w * 0.27), wy0 + int(h * 0.315)), (126, 190, 136), -1)
     for i in range(5):
-        y = int(h * (0.30 + 0.035 * i))
-        cv2.line(img, (int(w * 0.14), y), (int(w * 0.50 - 0.06 * w * (i % 3)), y), (120, 118, 112), 2)
-    # 底部 dock
-    cv2.rectangle(img, (int(w * 0.28), int(h * 0.88)), (int(w * 0.72), int(h * 0.95)), (60, 58, 54), -1)
+        y = wy0 + int(h * 0.39) + i * int(h * 0.052)
+        x1 = wx1 - int(w * (0.045 + 0.11 * (i % 3)))
+        cv2.line(img, (side_x1 + int(w * 0.035), y), (x1, y), (150, 156, 168), max(1, int(h * 0.010)), cv2.LINE_AA)
+    # 底部任务栏 + 居中图标
+    tb_y = int(h * 0.91)
+    bar = img.copy()
+    cv2.rectangle(bar, (0, tb_y), (w, h), (24, 25, 30), -1)
+    img = cv2.addWeighted(bar, 0.72, img, 0.28, 0)
+    icon_n = 6
+    step = int(w * 0.062)
+    x_start = (w - step * (icon_n - 1)) // 2
+    for i in range(icon_n):
+        cx = x_start + i * step
+        cy = (tb_y + h) // 2
+        s = max(3, int(min(w, h) * 0.017))
+        col = [(122, 172, 232), (108, 190, 122), (96, 104, 232), (198, 198, 206),
+               (86, 166, 224), (168, 124, 212)][i % 6]
+        cv2.rectangle(img, (cx - s, cy - s), (cx + s, cy + s), col, -1)
     return img
 
 
@@ -358,6 +401,19 @@ def make_ceramic_texture(rgb01: tuple[float, float, float], size: tuple[int, int
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     hl = np.exp(-((xx / max(w - 1, 1) - 0.32) ** 2) / (2.0 * 0.11 ** 2)) * (0.55 + 0.45 * np.exp(-((yy / max(h - 1, 1) - 0.35) ** 2) / 0.08))
     img = np.clip(img.astype(np.float32) + hl[:, :, None] * 30.0, 0, 255).astype(np.uint8)
+    return img
+
+
+def make_vase_texture(rgb01: tuple[float, float, float], size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """花瓶釉面纹理：陶瓷渐变 + 口沿/底足压暗 + 两道细釉线。"""
+    w, h = size
+    img = make_ceramic_texture(rgb01, size=(w, h))
+    img[:max(2, int(h * 0.035))] = np.clip(img[:max(2, int(h * 0.035))] * 0.82, 0, 255).astype(np.uint8)
+    img[-max(2, int(h * 0.04)):] = np.clip(img[-max(2, int(h * 0.04)):] * 0.80, 0, 255).astype(np.uint8)
+    for frac in (0.24, 0.66):
+        y = int(h * frac)
+        cv2.line(img, (0, y), (w, y), tuple(int(c * 0.78) for c in _solid_bgr(rgb01)), 2, cv2.LINE_AA)
+        cv2.line(img, (0, y + 3), (w, y + 3), tuple(min(255, int(c * 1.12)) for c in _solid_bgr(rgb01)), 1, cv2.LINE_AA)
     return img
 
 
@@ -652,8 +708,10 @@ def add_cylinder(mesh: ProcMesh, cx: float, y0: float, cz: float, radius: float,
         # 侧面四边形：底_i, 顶_i, 顶_{i+1}, 底_{i+1} -> 外法线
         mesh.faces.append((ring_b[i0], ring_t[i0], ring_t[i1]))
         mesh.faces.append((ring_b[i0], ring_t[i1], ring_b[i1]))
-    cb = mesh.add_vertex((cx, y0, cz), (0.5, 0.5))
-    ct = mesh.add_vertex((cx, y1, cz), (0.5, 0.5))
+    u_c = 0.5 * (uv_rect[0] + uv_rect[2])
+    v_c = 0.5 * (uv_rect[1] + uv_rect[3])
+    cb = mesh.add_vertex((cx, y0, cz), (u_c, v_c))
+    ct = mesh.add_vertex((cx, y1, cz), (u_c, v_c))
     # 顶盖：center, top_{i+1}, top_i -> +Y
     base_idx_t = len(mesh.verts)
     top_ring: list[int] = []
@@ -705,6 +763,57 @@ def add_frustum(mesh: ProcMesh, cx: float, y0: float, cz: float,
                                 ((u0 + u1) * 0.5, (v0 + v1) * 0.5)) for i in range(segments)]
         for i in range(segments):
             mesh.faces.append((cb, ring[i], ring[(i + 1) % segments]))
+
+
+def add_lathe(mesh: ProcMesh, cx: float, cz: float, profile: list[tuple[float, float]],
+              segments: int = 36, uv_rect: tuple[float, float, float, float] = (0, 0, 0, 0),
+              flip: bool = False) -> None:
+    """旋转体（花瓶/瓶子等）：profile 为自下而上的 (半径, y) 列表，共享环顶点平滑着色。"""
+    if len(profile) < 2:
+        return
+    u0, v0, u1, v1 = uv_rect
+    arc = [0.0]
+    for k in range(1, len(profile)):
+        dr = profile[k][0] - profile[k - 1][0]
+        dy = profile[k][1] - profile[k - 1][1]
+        arc.append(arc[-1] + math.hypot(dr, dy))
+    total = max(arc[-1], 1e-6)
+    rings: list[list[int]] = []
+    for k, (r, y) in enumerate(profile):
+        vk = v1 - (v1 - v0) * (arc[k] / total)  # 底部贴纹理下方，顶部贴上方
+        ring: list[int] = []
+        for i in range(segments + 1):
+            th = 2.0 * math.pi * i / segments
+            u = u0 + (u1 - u0) * (i / segments)
+            ring.append(mesh.add_vertex((cx + r * math.cos(th), y, cz + r * math.sin(th)), (u, vk)))
+        rings.append(ring)
+    for k in range(len(profile) - 1):
+        r0, r1 = rings[k], rings[k + 1]
+        for i in range(segments):
+            a, b, c, d = r0[i], r0[i + 1], r1[i + 1], r1[i]
+            if not flip:  # 外表面：底_i, 顶_i, 顶_{i+1} / 底_i, 顶_{i+1}, 底_{i+1}
+                mesh.faces.append((a, d, c))
+                mesh.faces.append((a, c, b))
+            else:         # 内表面（法线朝轴心）
+                mesh.faces.append((a, c, d))
+                mesh.faces.append((a, b, c))
+
+
+def add_disk(mesh: ProcMesh, cx: float, cz: float, radius: float, y: float,
+             segments: int = 36, uv_center: tuple[float, float] = (0.5, 0.5),
+             up: bool = True) -> None:
+    """水平圆盘封口（up=True 朝 +Y，up=False 朝 -Y）。"""
+    c = mesh.add_vertex((cx, y, cz), uv_center)
+    ring: list[int] = []
+    for i in range(segments):
+        th = 2.0 * math.pi * i / segments
+        ring.append(mesh.add_vertex((cx + radius * math.cos(th), y, cz + radius * math.sin(th)), uv_center))
+    for i in range(segments):
+        i0, i1 = i, (i + 1) % segments
+        if up:
+            mesh.faces.append((c, ring[i1], ring[i0]))
+        else:
+            mesh.faces.append((c, ring[i0], ring[i1]))
 
 
 def add_leaf(mesh: ProcMesh, origin: tuple[float, float, float], dir_x: float, dir_z: float,
@@ -1300,16 +1409,27 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         add_cylinder(mesh, 0.0, pot_h - 0.28, 0.0, pot_r * 0.90, 0.42,
                      segments=28, uv_rect=soil_rect)
         origin = (0.0, pot_h, 0.0)
-        n_leaves = 11
-        for i in range(n_leaves):
-            ang = 2.0 * math.pi * i / n_leaves + 0.22 * math.sin(i * 2.3)
+        # 外层 9 片舒展大叶 + 内层 6 片较小的近直立叶，形成蓬松的盆栽轮廓
+        n_outer = 9
+        for i in range(n_outer):
+            ang = 2.0 * math.pi * i / n_outer + 0.22 * math.sin(i * 2.3)
             dx, dz = math.cos(ang), math.sin(ang)
-            scale_len = 0.72 + 0.26 * ((i * 5) % 7) / 6.0
+            scale_len = 0.78 + 0.22 * ((i * 5) % 7) / 6.0
             reach_x = w * 0.47 * scale_len
             reach_z = d * 0.47 * scale_len
-            leaf_w = min(w, d) * 0.115 * (0.85 + 0.25 * ((i * 3) % 4) / 3.0)
+            leaf_w = min(w, d) * 0.145 * (0.88 + 0.24 * ((i * 3) % 4) / 3.0)
             add_leaf(mesh, origin, dx, dz, reach_x, reach_z, peak_y=h, width=leaf_w,
                      uv_rect=leaf_rect, rows=7, cols=3, cup=0.55)
+        n_inner = 6
+        for i in range(n_inner):
+            ang = 2.0 * math.pi * (i + 0.5) / n_inner + 0.18 * math.cos(i * 1.9)
+            dx, dz = math.cos(ang), math.sin(ang)
+            scale_len = 0.42 + 0.20 * ((i * 3) % 5) / 4.0
+            reach_x = w * 0.47 * scale_len
+            reach_z = d * 0.47 * scale_len
+            leaf_w = min(w, d) * 0.105 * (0.90 + 0.20 * ((i * 2) % 3) / 2.0)
+            add_leaf(mesh, (0.0, pot_h + 0.15, 0.0), dx, dz, reach_x, reach_z,
+                     peak_y=h * 0.94, width=leaf_w, uv_rect=leaf_rect, rows=6, cols=3, cup=0.68)
         return {"mesh": mesh, "atlas": atlas.img,
                 "kd": style.get("color", leaf_rgb),
                 "ks": float(style.get("ks", 0.12)), "ns": float(style.get("ns", 18.0))}
@@ -1376,13 +1496,82 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
                 "kd": style.get("color", mean_rgb),
                 "ks": float(style.get("ks", 0.32)), "ns": float(style.get("ns", 50.0))}
 
+    # ---------------- vase ----------------
+    if shape == "vase":
+        r = float(dims.get("radius", float(dims.get("width", 10.0)) * 0.5))
+        h = float(dims["height"])
+        # 2D 框/视差常把瓶身量得偏宽；限制最大半径保持花瓶细高比例，避免出现扁平巨盆
+        r = min(r, 0.58 * h)
+        top_img = textures.get("top")
+        base_rgb = DEFAULT_COLORS_RGB["vase"]
+        if top_img is not None:
+            mean_rgb = mean_rgb_bgr01(top_img)
+            lum = 0.2126 * mean_rgb[0] + 0.7152 * mean_rgb[1] + 0.0722 * mean_rgb[2]
+            if 0.06 < lum < 0.90:
+                base_rgb = tuple(0.65 * c + 0.35 * base_rgb[i] for i, c in enumerate(mean_rgb))
+        atlas = Atlas(512, 512, bg_bgr=(128, 128, 128))
+        wall_rect = atlas.place(make_vase_texture(base_rgb, (256, 512)), (0, 0, 256, 512))
+        inner_rgb = tuple(c * 0.34 for c in base_rgb)
+        inner_rect = atlas.solid(inner_rgb, (256, 0, 512, 512), shade=0.82)
+        scene_mesh = ProcMesh()
+        seg = int(style.get("segments", 32)) if isinstance(style, dict) else 32
+        # 外轮廓：圈足 -> 鼓腹 -> 收肩 -> 颈部 -> 翻口（半径按 r 归一化）
+        outer = [
+            (0.56 * r, 0.00 * h), (0.68 * r, 0.04 * h), (0.90 * r, 0.16 * h),
+            (1.00 * r, 0.34 * h), (0.97 * r, 0.50 * h), (0.84 * r, 0.66 * h),
+            (0.63 * r, 0.78 * h), (0.49 * r, 0.87 * h), (0.50 * r, 0.94 * h),
+            (0.55 * r, 1.00 * h),
+        ]
+        add_lathe(scene_mesh, 0.0, 0.0, outer, segments=seg, uv_rect=wall_rect, flip=False)
+        add_disk(scene_mesh, 0.0, 0.0, outer[0][0] * 0.98, 0.0, segments=seg,
+                 uv_center=((wall_rect[0] + wall_rect[2]) * 0.5, wall_rect[3] * 0.98), up=False)
+        # 内腔：从内底到口沿，flip=True 使法线朝轴心
+        inner = [
+            (0.30 * r, 0.46 * h), (0.40 * r, 0.58 * h), (0.48 * r, 0.76 * h),
+            (0.50 * r, 0.90 * h), (0.47 * r, 0.985 * h),
+        ]
+        add_lathe(scene_mesh, 0.0, 0.0, inner, segments=seg, uv_rect=inner_rect, flip=True)
+        add_disk(scene_mesh, 0.0, 0.0, inner[0][0], inner[0][1], segments=seg,
+                 uv_center=((inner_rect[0] + inner_rect[2]) * 0.5, (inner_rect[1] + inner_rect[3]) * 0.5),
+                 up=True)
+        # 口沿环面：连接外口沿与内口沿
+        r_out, y_out = outer[-1]
+        r_in, y_in = inner[-1]
+        rim_outer: list[int] = []
+        rim_inner: list[int] = []
+        u0, v0, u1, v1 = wall_rect
+        for i in range(seg + 1):
+            th = 2.0 * math.pi * i / seg
+            u = u0 + (u1 - u0) * (i / seg)
+            rim_outer.append(scene_mesh.add_vertex(
+                (r_out * math.cos(th), y_out, r_out * math.sin(th)), (u, v0 + (v1 - v0) * 0.02)))
+            rim_inner.append(scene_mesh.add_vertex(
+                (r_in * math.cos(th), y_in, r_in * math.sin(th)), (u, v0 + (v1 - v0) * 0.05)))
+        for i in range(seg):
+            a, b = rim_outer[i], rim_outer[i + 1]
+            c, d = rim_inner[i + 1], rim_inner[i]
+            scene_mesh.faces.append((a, d, c))
+            scene_mesh.faces.append((a, c, b))
+        return {"mesh": scene_mesh, "atlas": atlas.img,
+                "kd": style.get("color", base_rgb),
+                "ks": float(style.get("ks", 0.42)), "ns": float(style.get("ns", 72.0))}
+
     # ---------------- cylinder ----------------
     if shape == "cylinder":
         r = float(dims["radius"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        base_rgb = DEFAULT_COLORS_RGB.get("cup", (0.80, 0.80, 0.82))
+        if top_img is not None:
+            mean_rgb = mean_rgb_bgr01(top_img)
+            lum = 0.2126 * mean_rgb[0] + 0.7152 * mean_rgb[1] + 0.0722 * mean_rgb[2]
+            if 0.06 < lum < 0.92:
+                base_rgb = tuple(0.6 * c + 0.4 * base_rgb[i] for i, c in enumerate(mean_rgb))
+        atlas = Atlas(512, 512, bg_bgr=(128, 128, 128))
+        wall_rect = atlas.place(make_ceramic_texture(base_rgb, (256, 512)), (0, 0, 256, 512))
         mesh = ProcMesh()
-        add_cylinder(mesh, 0.0, 0.0, 0.0, r, h, segments=int(style.get("segments", 40)))
-        return {"mesh": mesh, "atlas": None,
-                "kd": style.get("color", (0.80, 0.80, 0.82)),
+        add_cylinder(mesh, 0.0, 0.0, 0.0, r, h, segments=int(style.get("segments", 40)), uv_rect=wall_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", base_rgb),
                 "ks": float(style.get("ks", 0.35)), "ns": float(style.get("ns", 60.0))}
 
     # ---------------- ellipsoid ----------------
@@ -1444,7 +1633,7 @@ def infer_shape(label: str, explicit_shape: str | None = None) -> str:
     if "mouse" in lb or "鼠标" in lb:
         return "mouse"
     if "bottle" in lb or "vase" in lb or "jar" in lb:
-        return "cylinder"
+        return "vase"
     if "apple" in lb or "orange" in lb or "fruit" in lb:
         return "ellipsoid"
     return "box"

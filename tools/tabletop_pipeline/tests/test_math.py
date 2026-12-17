@@ -393,9 +393,10 @@ class TestAssetAndValidate(unittest.TestCase):
         ang = np.linspace(0.0, 2.0 * np.pi, 40, endpoint=False)
         mask_world = np.stack([8.75 * np.cos(ang), 5.25 * np.sin(ang)], axis=1)
         fp = OrientedFootprint(cx=0.0, cz=0.0, width=20.0, depth=12.0, yaw_deg=0.0)
-        raw = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96))
+        raw = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96),
+                                        clean_table_bg=False)
         clean = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96),
-                                          mask_polygon_world=mask_world)
+                                          mask_polygon_world=mask_world, clean_table_bg=False)
         desk = np.array([40.0, 90.0, 150.0])
         obj = np.array([60.0, 180.0, 70.0])
 
@@ -408,8 +409,27 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertLess(_corner_dist(clean), 30.0)
         self.assertLess(float(np.linalg.norm(clean[48, 80].astype(np.float32) - obj)), 25.0)
 
+    def test_table_background_texture_cleanup(self):
+        """无 mask 的人工补标裁剪：按整张俯视图桌面主色清理边界连通背景。"""
+        import cv2
+        from tabletop_pipeline.textures import clean_table_background
+
+        desk = np.full((120, 200, 3), (170, 200, 220), dtype=np.uint8)
+        desk[:, 98:102] = (162, 192, 212)  # 轻微木纹变化，不改变主色
+        bg_lab = cv2.cvtColor(desk, cv2.COLOR_BGR2LAB).astype(np.float32).mean(axis=(0, 1))
+        crop = np.full((120, 160, 3), (170, 200, 220), dtype=np.uint8)
+        crop[25:95, 30:130] = (115, 115, 115)  # 居中灰色键盘，外圈是木色桌面
+        out, applied = clean_table_background(crop, bg_lab, tol=28.0)
+        self.assertTrue(applied)
+        self.assertLess(float(np.linalg.norm(out[60, 80].astype(np.float32) - 115.0)), 6.0)
+        self.assertLess(float(np.linalg.norm(out[3, 3].astype(np.float32) - 115.0)), 40.0)
+        # 满幅物体（没有桌面背景）不应被误清理
+        full = np.full((120, 160, 3), (115, 115, 115), dtype=np.uint8)
+        _, applied2 = clean_table_background(full, bg_lab, tol=28.0)
+        self.assertFalse(applied2)
+
     def test_procedural_special_shapes(self):
-        """monitor/keyboard/plant/banana/mug 程序化形状、包围盒、UV 与 label 推断。"""
+        """monitor/keyboard/plant/banana/mug/vase 程序化形状、包围盒、UV 与 label 推断。"""
         from tabletop_pipeline.procedural import build_object, infer_shape
 
         cases = [
@@ -418,6 +438,7 @@ class TestAssetAndValidate(unittest.TestCase):
             ("plant", {"width": 22.0, "depth": 22.0, "height": 18.0}, 500, 18.05),
             ("banana", {"width": 18.0, "depth": 7.0, "height": 3.5}, 180, 3.5),
             ("mug", {"radius": 4.2, "height": 9.5}, 200, 9.5),
+            ("vase", {"radius": 5.0, "height": 16.0}, 400, 16.05),
         ]
         for shape, dims, min_faces, max_h in cases:
             res = build_object(shape, dims)
@@ -438,6 +459,8 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertEqual(infer_shape("banana"), "banana")
         self.assertEqual(infer_shape("mug"), "mug")
         self.assertEqual(infer_shape("mouse"), "mouse")
+        self.assertEqual(infer_shape("vase"), "vase")
+        self.assertEqual(infer_shape("water bottle"), "vase")
 
 
 if __name__ == "__main__":
