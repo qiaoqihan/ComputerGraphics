@@ -114,7 +114,8 @@ def resolve_texture_choice(choice: Any, *, footprint: OrientedFootprint | None,
                            rect_top: np.ndarray | None, table_cm: list[float], px_per_cm: float,
                            annotations: dict[str, Any], scene_input_dir: Path, input_root: Path,
                            img_cache: dict[str, np.ndarray], out_size: tuple[int, int] = (512, 512),
-                           inset_ratio: float = 0.03) -> np.ndarray | None:
+                           inset_ratio: float = 0.03,
+                           mask_polygon_world: np.ndarray | list | None = None) -> np.ndarray | None:
     """解析 spec 中的纹理配置，返回 BGR 图像或 None（用程序化默认纹理/纯色）。
 
     取值：
@@ -126,9 +127,10 @@ def resolve_texture_choice(choice: Any, *, footprint: OrientedFootprint | None,
     if choice is None:
         return None
     if isinstance(choice, bool):
-        return None if not choice else (crop_oriented_top_texture(rect_top, footprint, table_cm, px_per_cm,
-                                                                  out_size=out_size, inset_ratio=inset_ratio)
-                                        if rect_top is not None and footprint is not None else None)
+        return None if not choice else (crop_oriented_top_texture(
+            rect_top, footprint, table_cm, px_per_cm, out_size=out_size, inset_ratio=inset_ratio,
+            mask_polygon_world=mask_polygon_world)
+            if rect_top is not None and footprint is not None else None)
     s = str(choice).strip()
     low = s.lower()
     if low in ("", "none", "null", "false", "default"):
@@ -137,7 +139,8 @@ def resolve_texture_choice(choice: Any, *, footprint: OrientedFootprint | None,
         if rect_top is None or footprint is None:
             return None
         return crop_oriented_top_texture(rect_top, footprint, table_cm, px_per_cm,
-                                         out_size=out_size, inset_ratio=inset_ratio)
+                                         out_size=out_size, inset_ratio=inset_ratio,
+                                         mask_polygon_world=mask_polygon_world)
     if low.startswith("quad:"):
         qname = s.split(":", 1)[1].strip()
         q = (annotations.get("texture_quads") or {}).get(qname)
@@ -260,10 +263,11 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
             top_img = resolve_texture_choice(
                 top_choice, footprint=fp, rect_top=rect_top_bgr, table_cm=table_cm, px_per_cm=px_per_cm,
                 annotations=annotations, scene_input_dir=scene_input_dir, input_root=input_root,
-                img_cache=img_cache, out_size=(512, 512), inset_ratio=float(tex_cfg.get("top_inset", 0.03)))
+                img_cache=img_cache, out_size=(512, 512), inset_ratio=float(tex_cfg.get("top_inset", 0.03)),
+                mask_polygon_world=entry.get("mask_polygon_world"))
             if top_img is not None:
                 textures["top"] = top_img
-            if shape == "laptop":
+            if shape in ("laptop", "monitor"):
                 screen_img = resolve_texture_choice(
                     tex_cfg.get("screen", tex_cfg.get("front", "default")),
                     footprint=None, rect_top=None, table_cm=table_cm, px_per_cm=px_per_cm,

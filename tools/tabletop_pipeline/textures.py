@@ -30,11 +30,19 @@ def crop_oriented_top_texture(rect_bgr: np.ndarray, footprint: OrientedFootprint
                               table_cm: list[float], px_per_cm: float,
                               out_size: tuple[int, int] = (512, 512),
                               inset_ratio: float = 0.03,
-                              out_path: str | Path | None = None) -> np.ndarray:
+                              out_path: str | Path | None = None,
+                              mask_polygon_world: np.ndarray | list | None = None,
+                              mask_inpaint: bool = True) -> np.ndarray:
     """从校正后的俯视图裁出物体的顶面纹理（按 footprint 的朝向旋转）。
 
     局部矩形角点顺序 (-x,-z),(-x,+z),(+x,+z),(+x,-z) 分别对应纹理图像的
     左上、左下、右下、右上；inset_ratio 向内收缩以避免带入边缘背景。
+
+    mask_polygon_world: 可选，检测/分割实例在桌面世界系 (X,Z) cm 中的轮廓。
+    参考 TabletopGen 的"实例 mask 提取物体图像 + 遮挡修复"思路：先在 rectified
+    空间栅格化 mask，再 warp 到纹理输出空间，对 mask 之外的背景区域用 Telea
+    算法沿物体边界向内修补（inpaint），避免校正后框角上的桌面/杂物被贴到物体
+    顶面；对不规则物体（鼠标、香蕉、盆栽等）尤其明显。
     """
     scale = max(0.5, 1.0 - 2.0 * float(inset_ratio))
     fp_in = OrientedFootprint(cx=footprint.cx, cz=footprint.cz,
@@ -47,6 +55,55 @@ def crop_oriented_top_texture(rect_bgr: np.ndarray, footprint: OrientedFootprint
     M = cv2.getPerspectiveTransform(src, dst)
     out = cv2.warpPerspective(rect_bgr, M, (w, h), flags=cv2.INTER_LINEAR,
                               borderMode=cv2.BORDER_REPLICATE)
+
+    if mask_polygon_world is not None and len(mask_polygon_world) >= 3:
+        mw = np.asarray(mask_polygon_world, dtype=np.float64).reshape(-1, 2)
+        rect_mask = np.zeros(rect_bgr.shape[:2], dtype=np.uint8)
+        poly_px = table_plane_to_rectified_pixel(mw, table_cm, px_per_cm)
+        cv2.fillPoly(rect_mask, [np.round(poly_px).astype(np.int32)], 255)
+        mask_out = cv2.warpPerspective(rect_mask, M, (w, h), flags=cv2.INTER_NEAREST,
+                                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        cover = float((mask_out > 127).mean())
+        if 0.03 <= cover <= 0.995:
+            # 1) 先用较深的核心区估计物体主色（避开边缘混入的背景/手指）
+            k_core = max(5, int(round(0.10 * min(w, h))) | 1)
+            core = cv2.erode(mask_out, np.ones((k_core, k_core), np.uint8), iterations=1)
+            if int((core > 127).sum()) >= 16:
+                core_pixels = out[core > 127].astype(np.float32)
+                core_rgb = core_pixels.mean(axis=0)
+                core_dist = np.linalg.norm(out.astype(np.float32) - core_rgb[None, None, :], axis=2)
+                # 2) mask 边缘带内，颜色明显偏离核心主色的像素视为混入的背景/手部
+                #    （例如 YOLO mask 把鼠标下方浅色桌面/手指圈进来的白边），一并挖掉
+                mask_dist = cv2.distanceTransform(mask_out, cv2.DIST_L2, 5)
+                band = (mask_out > 127) & (mask_dist < 0.14 * min(w, h))
+                if int((core > 127).sum()) > 0:
+                    thr = max(65.0, float(np.percentile(core_dist[core > 127], 90)) * 1.6)
+                else:
+                    thr = 65.0
+                clean = mask_out.copy()
+                clean[band & (core_dist > thr)] = 0
+            else:
+                core_rgb = out[mask_out > 127].mean(axis=0).astype(np.float32)
+                clean = mask_out
+            # 轻微腐蚀 1~2 px，去掉抗锯齿边界
+            clean = cv2.erode(clean, np.ones((3, 3), np.uint8), iterations=1)
+            if int((clean > 127).sum()) >= 32:
+                if mask_inpaint:
+                    inpainted = cv2.inpaint(out, cv2.bitwise_not(clean), 5, cv2.INPAINT_TELEA)
+                    # 远离物体边界的大块空白（框角/背景）逐渐收敛到物体核心均值色，
+                    # 避免 Telea 从边界少数杂色像素（如手指/阴影）向外拖出脏色带。
+                    dist_out = cv2.distanceTransform(255 - clean, cv2.DIST_L2, 5)
+                    far = np.clip(dist_out / max(8.0, 0.06 * min(w, h)), 0.0, 1.0)[..., None]
+                    inpainted = np.clip(inpainted.astype(np.float32) * (1.0 - far)
+                                        + core_rgb[None, None, :] * far, 0, 255).astype(np.uint8)
+                    soft = cv2.GaussianBlur(clean, (0, 0), 1.5).astype(np.float32) / 255.0
+                    soft = np.clip(soft, 0.0, 1.0)[..., None]
+                    out = np.clip(out.astype(np.float32) * soft
+                                  + inpainted.astype(np.float32) * (1.0 - soft),
+                                  0, 255).astype(np.uint8)
+                else:
+                    out = cv2.bitwise_and(out, out, mask=clean)
+
     if out_path is not None:
         imwrite_unicode(out_path, out)
     return out

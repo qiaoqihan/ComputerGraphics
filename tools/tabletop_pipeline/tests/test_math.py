@@ -379,5 +379,66 @@ class TestAssetAndValidate(unittest.TestCase):
             self.assertEqual(n_v, n_vt)
 
 
+    def test_mask_guided_texture_cleanup(self):
+        """带实例 mask 的顶面裁剪：mask 外背景应被修复为物体颜色，而不是残留桌面背景。"""
+        import cv2
+        from tabletop_pipeline.geometry import OrientedFootprint
+        from tabletop_pipeline.textures import crop_oriented_top_texture
+
+        table_cm = [60.0, 40.0]
+        px_per_cm = 8.0
+        rect = np.zeros((320, 480, 3), dtype=np.uint8)
+        rect[:, :] = (40, 90, 150)  # 木色桌面背景（BGR）
+        cv2.ellipse(rect, (240, 160), (70, 42), 0, 0, 360, (60, 180, 70), -1)  # 绿色物体
+        ang = np.linspace(0.0, 2.0 * np.pi, 40, endpoint=False)
+        mask_world = np.stack([8.75 * np.cos(ang), 5.25 * np.sin(ang)], axis=1)
+        fp = OrientedFootprint(cx=0.0, cz=0.0, width=20.0, depth=12.0, yaw_deg=0.0)
+        raw = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96))
+        clean = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96),
+                                          mask_polygon_world=mask_world)
+        desk = np.array([40.0, 90.0, 150.0])
+        obj = np.array([60.0, 180.0, 70.0])
+
+        def _corner_dist(img):
+            pts = np.array([img[2, 2], img[2, -3], img[-3, 2], img[-3, -3]], dtype=np.float32)
+            return float(np.linalg.norm(pts - obj[None, :], axis=1).mean())
+
+        # 未清理时四角是桌面背景；清理后四角应接近绿色物体表面
+        self.assertLess(float(np.linalg.norm(raw[2, 2].astype(np.float32) - desk)), 20.0)
+        self.assertLess(_corner_dist(clean), 30.0)
+        self.assertLess(float(np.linalg.norm(clean[48, 80].astype(np.float32) - obj)), 25.0)
+
+    def test_procedural_special_shapes(self):
+        """monitor/keyboard/plant/banana/mug 程序化形状、包围盒、UV 与 label 推断。"""
+        from tabletop_pipeline.procedural import build_object, infer_shape
+
+        cases = [
+            ("monitor", {"width": 34.0, "depth": 12.0, "height": 30.0}, 80, 30.0),
+            ("keyboard", {"width": 40.0, "depth": 14.0, "height": 2.0}, 400, 2.0),
+            ("plant", {"width": 22.0, "depth": 22.0, "height": 18.0}, 500, 18.05),
+            ("banana", {"width": 18.0, "depth": 7.0, "height": 3.5}, 180, 3.5),
+            ("mug", {"radius": 4.2, "height": 9.5}, 200, 9.5),
+        ]
+        for shape, dims, min_faces, max_h in cases:
+            res = build_object(shape, dims)
+            mesh = res["mesh"]
+            v = np.array(mesh.verts, dtype=np.float64)
+            uv = np.array(mesh.uvs, dtype=np.float64)
+            self.assertTrue(np.isfinite(v).all(), shape)
+            self.assertGreaterEqual(mesh.num_faces, min_faces, shape)
+            self.assertGreaterEqual(float(v[:, 1].min()), -1e-3, shape)
+            self.assertLessEqual(float(v[:, 1].max()), max_h + 1e-3, shape)
+            self.assertIsNotNone(res["atlas"], shape)
+            self.assertGreaterEqual(float(uv.min()), -1e-4, shape)
+            self.assertLessEqual(float(uv.max()), 1.0 + 1e-4, shape)
+        self.assertEqual(infer_shape("monitor"), "monitor")
+        self.assertEqual(infer_shape("tv"), "monitor")
+        self.assertEqual(infer_shape("keyboard"), "keyboard")
+        self.assertEqual(infer_shape("potted plant"), "plant")
+        self.assertEqual(infer_shape("banana"), "banana")
+        self.assertEqual(infer_shape("mug"), "mug")
+        self.assertEqual(infer_shape("mouse"), "mouse")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

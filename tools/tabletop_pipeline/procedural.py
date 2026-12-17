@@ -1,10 +1,16 @@
 """规则物体程序化带 UV 的 OBJ/MTL/PNG 生成（cm 坐标系，底面中心在原点，y=0 为底面）。
 
 支持形状：
-- box / book / phone / tissue_box : 长方体 + 单张纹理图集（顶面用实拍裁图，侧面用平均色）
-- desk   : 桌面板 + 4 条桌腿（顶面为校正后的桌面纹理）
-- laptop : 底座 + 倾斜屏幕面板（键盘纹理 + 屏幕纹理，单图集）
-- cylinder / ellipsoid : 平滑着色，纯材质（用于程序化兜底的杯子/鼠标等）
+- box / book / phone / tissue_box : 倒角盒体 + 单张纹理图集（顶面用实拍裁图，侧面用纸页/金属/渐变纹理）
+- desk   : 倒角桌面板 + 4 条桌腿（顶面为校正后的桌面纹理）
+- laptop : 倒角底座 + 倾斜屏幕面板 + 转轴（键盘纹理 + 屏幕纹理，单图集）
+- mouse  : 超椭圆平面轮廓 + 圆顶 + 独立滚轮
+- monitor: 底座 + 支架立柱 + 倾斜屏幕面板（边框/背板/屏幕贴图）
+- keyboard: 倒角底座 + 与纹理网格对齐的 3D 键帽
+- plant  : 圆台花盆 + 盆土 + 11 片双面拱形叶片
+- banana : 月牙形弯曲管道网格（沿长度方向截面渐变）
+- mug    : 带内腔/杯口厚度/圆弧把手的马克杯
+- cylinder / ellipsoid : 平滑着色，纯材质（用于程序化兜底的杯子/花瓶等）
 
 所有 UV 以图像约定（u 向右，v 向下）记录在 ProcMesh.uvs 中，写 OBJ 时统一翻转 v。
 """
@@ -100,26 +106,74 @@ def _uv_side(rect: tuple[float, float, float, float]) -> list[tuple[float, float
     return [(u0, v1), (u1, v1), (u1, v0), (u0, v0)]
 
 
-def make_keyboard_texture(size: tuple[int, int] = (512, 512)) -> np.ndarray:
-    """默认笔记本键盘纹理（深灰底座 + 键帽网格）。"""
+KEYBOARD_COLS = 15
+KEYBOARD_ROWS = 5
+
+
+def keyboard_key_cells(cols: int = KEYBOARD_COLS, rows: int = KEYBOARD_ROWS) -> list[tuple[int, int, int]]:
+    """完整桌面键盘的键帽网格（行, 起始列, 跨列数）。最后一行含长空格键。"""
+    cells: list[tuple[int, int, int]] = []
+    for r in range(rows - 1):
+        for c in range(cols):
+            cells.append((r, c, 1))
+    # 最后一行：左 3 键 + 空格（跨 9 列）+ 右 3 键
+    for c in (0, 1, 2):
+        cells.append((rows - 1, c, 1))
+    cells.append((rows - 1, 3, max(1, cols - 6)))
+    for c in range(cols - 3, cols):
+        cells.append((rows - 1, c, 1))
+    return cells
+
+
+def make_keyboard_texture(size: tuple[int, int] = (512, 512), full: bool = False) -> np.ndarray:
+    """键盘顶面纹理。
+
+    full=False：笔记本键盘（深灰底座 + 14×5 键帽 + 下方触控板，沿用旧逻辑）；
+    full=True ：完整桌面键盘（15×5 键帽 + 底部空格键，与 `add_keyboard_keys` 几何对齐）。
+    """
     w, h = size
     img = np.zeros((h, w, 3), dtype=np.uint8)
-    img[:, :] = (52, 50, 48)
-    cols, rows = 14, 5
-    mx, my = int(w * 0.06), int(h * 0.08)
-    cw = (w - 2 * mx) / cols
-    rh = (h - 2 * my) / rows
-    for r in range(rows):
-        for c in range(cols):
-            x0 = int(mx + c * cw + cw * 0.08)
-            x1 = int(mx + (c + 1) * cw - cw * 0.08)
-            y0 = int(my + r * rh + rh * 0.12)
-            y1 = int(my + (r + 1) * rh - rh * 0.12)
-            cv2.rectangle(img, (x0, y0), (x1, y1), (78, 76, 74), -1)
-            cv2.rectangle(img, (x0, y0), (x1, y1), (38, 38, 38), 1)
-    # 触控板
-    cv2.rectangle(img, (int(w * 0.34), int(h * 0.70)), (int(w * 0.66), int(h * 0.93)), (64, 62, 60), -1)
-    cv2.rectangle(img, (int(w * 0.34), int(h * 0.70)), (int(w * 0.66), int(h * 0.93)), (40, 40, 40), 1)
+    img[:, :] = (52, 50, 48) if not full else (34, 33, 34)
+    if not full:
+        cols, rows = 14, 5
+        mx, my = int(w * 0.06), int(h * 0.08)
+        cw = (w - 2 * mx) / cols
+        rh = (h - 2 * my) / rows
+        for r in range(rows):
+            for c in range(cols):
+                x0 = int(mx + c * cw + cw * 0.08)
+                x1 = int(mx + (c + 1) * cw - cw * 0.08)
+                y0 = int(my + r * rh + rh * 0.12)
+                y1 = int(my + (r + 1) * rh - rh * 0.12)
+                cv2.rectangle(img, (x0, y0), (x1, y1), (78, 76, 74), -1)
+                cv2.rectangle(img, (x0, y0), (x1, y1), (38, 38, 38), 1)
+        # 触控板
+        cv2.rectangle(img, (int(w * 0.34), int(h * 0.70)), (int(w * 0.66), int(h * 0.93)), (64, 62, 60), -1)
+        cv2.rectangle(img, (int(w * 0.34), int(h * 0.70)), (int(w * 0.66), int(h * 0.93)), (40, 40, 40), 1)
+        return img
+    # 完整键盘：与几何键帽共用的分数网格
+    mx, my = 0.045 * w, 0.075 * h
+    usable_w, usable_h = w - 2 * mx, h - 2 * my
+    cw = usable_w / KEYBOARD_COLS
+    ch = usable_h / KEYBOARD_ROWS
+    for r, c, span in keyboard_key_cells():
+        cell_x0 = mx + c * cw
+        cell_x1 = cell_x0 + span * cw
+        cell_y0 = my + r * ch
+        cell_y1 = cell_y0 + ch
+        gx, gy = 0.10 * cw, 0.14 * ch
+        x0, x1 = int(cell_x0 + gx), int(cell_x1 - gx)
+        y0, y1 = int(cell_y0 + gy), int(cell_y1 - gy)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (70, 69, 68), -1)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (24, 24, 25), 1)
+        # 键帽上沿高光 + 简单字符横线纹理
+        if y1 - y0 > 12:
+            cv2.line(img, (x0 + 3, y0 + 3), (x1 - 3, y0 + 3), (104, 102, 100), 1)
+            cy = (y0 + y1) // 2
+            if span == 1:
+                cv2.line(img, (x0 + 5, cy), (x1 - 5, cy), (46, 46, 47), 1)
+            else:
+                cv2.line(img, ((x0 + x1) // 2 - 28, cy), ((x0 + x1) // 2 + 28, cy), (46, 46, 47), 1)
     return img
 
 
@@ -243,6 +297,92 @@ def make_mouse_texture(size: tuple[int, int] = (512, 512)) -> np.ndarray:
     cv2.ellipse(img, (seam_x, int(h * 0.70)), (int(w * 0.22), int(h * 0.16)), 0, 0, 360,
                 (56, 56, 60), 2, cv2.LINE_AA)
     return img
+
+
+def make_leaf_texture(rgb01: tuple[float, float, float], size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """植物叶片纹理：中央叶脉提亮、两侧渐暗、轻微斑驳。u 横跨叶宽，v 沿叶片长度。"""
+    w, h = size
+    rng = np.random.default_rng(2024)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    sx = np.abs(xx / max(w - 1, 1) - 0.5) * 2.0  # 0 中脉 -> 1 叶缘
+    base = np.array(_solid_bgr(rgb01), dtype=np.float32)
+    shade = (1.14 - 0.34 * sx) * (0.92 + 0.12 * (yy / max(h - 1, 1)))
+    img = np.clip(base[None, None, :] * shade[:, :, None], 0, 255).astype(np.float32)
+    # 中央主脉（略偏黄绿高光）与两侧斜向侧脉
+    vein = np.array(_solid_bgr((min(1.0, rgb01[0] * 1.25 + 0.08),
+                                min(1.0, rgb01[1] * 1.20 + 0.08),
+                                min(1.0, rgb01[2] * 1.10 + 0.04))), dtype=np.float32)
+    mid = np.exp(-((xx - w * 0.5) ** 2) / (2.0 * (max(1.5, w * 0.022)) ** 2))
+    img = img * (1.0 - 0.55 * mid[:, :, None]) + vein[None, None, :] * (0.55 * mid[:, :, None])
+    vein_color = tuple(int(round(float(c))) for c in vein)
+    for k in range(1, 8):
+        yk = h * k / 8.0
+        # 从主脉向两侧斜下方的细叶脉
+        cv2.line(img, (int(w * 0.5), int(yk)), (int(w * 0.94), int(yk + h * 0.035)), vein_color, 1, cv2.LINE_AA)
+        cv2.line(img, (int(w * 0.5), int(yk)), (int(w * 0.06), int(yk + h * 0.035)), vein_color, 1, cv2.LINE_AA)
+    img += rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def make_banana_texture(rgb01: tuple[float, float, float], size: tuple[int, int] = (768, 512)) -> np.ndarray:
+    """香蕉果皮纹理：沿长度方向（u）两端褐/青、中间明黄，纵向棱线（v）。"""
+    w, h = size
+    rng = np.random.default_rng(88)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    u = xx / max(w - 1, 1)
+    v = yy / max(h - 1, 1)
+    base = np.array(_solid_bgr(rgb01), dtype=np.float32)
+    # 周向明暗：顶部受光略亮，底部略暗
+    shade = 0.86 + 0.20 * np.cos(v * 2.0 * np.pi - 0.7)
+    img = np.broadcast_to(base[None, None, :] * shade[:, :, None], (h, w, 3)).astype(np.float32).copy()
+    # 纵向果棱（沿长度方向的暗线）
+    for off in (0.20, 0.38, 0.62, 0.80):
+        band = np.exp(-((v - off) ** 2) / (2.0 * 0.018 ** 2))
+        img *= (1.0 - 0.18 * band[:, :, None])
+    # 高光条
+    hl = np.exp(-((v - 0.27) ** 2) / (2.0 * 0.055 ** 2))
+    img += hl[:, :, None] * np.array([18.0, 20.0, 16.0], dtype=np.float32)
+    # 两端：青绿->褐色果柄/花萼
+    tip = np.clip((u - 0.88) / 0.10, 0.0, 1.0) + np.clip((0.10 - u) / 0.10, 0.0, 1.0)
+    tip = np.clip(tip, 0.0, 1.0)[..., None]
+    tip_col = np.array(_solid_bgr((0.36, 0.30, 0.16)), dtype=np.float32)
+    img = img * (1.0 - tip) + tip_col[None, None, :] * tip
+    img += rng.normal(0.0, 2.0, size=(h, w, 1)).astype(np.float32)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def make_ceramic_texture(rgb01: tuple[float, float, float], size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """陶瓷杯壁纹理：竖向釉色渐变 + 中部柔和高光带。"""
+    w, h = size
+    img = make_gradient_side(rgb01, size=(w, h), top_shade=1.05, bottom_shade=0.80, noise=1.0)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    hl = np.exp(-((xx / max(w - 1, 1) - 0.32) ** 2) / (2.0 * 0.11 ** 2)) * (0.55 + 0.45 * np.exp(-((yy / max(h - 1, 1) - 0.35) ** 2) / 0.08))
+    img = np.clip(img.astype(np.float32) + hl[:, :, None] * 30.0, 0, 255).astype(np.uint8)
+    return img
+
+
+def make_pot_texture(size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """陶土花盆纹理：赤陶渐变 + 横向拉坯纹。"""
+    w, h = size
+    img = make_gradient_side((0.62, 0.38, 0.27), size=(w, h), top_shade=1.10, bottom_shade=0.76, noise=2.0)
+    for i in range(1, 7):
+        y = int(h * i / 7)
+        cv2.line(img, (0, y), (w, y), (84, 52, 38), 1, cv2.LINE_AA)
+        cv2.line(img, (0, y + 2), (w, y + 2), (178, 122, 92), 1, cv2.LINE_AA)
+    return img
+
+
+def make_soil_texture(size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """盆土纹理：深褐色 + 颗粒噪点。"""
+    w, h = size
+    rng = np.random.default_rng(7)
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    img[:, :] = np.array([36, 48, 68], dtype=np.float32)
+    img += rng.normal(0.0, 12.0, size=(h, w, 1)).astype(np.float32)
+    for _ in range(90):
+        cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
+        cv2.circle(img, (cx, cy), int(rng.integers(1, 4)), (46, 62, 86), -1)
+    return np.clip(img, 0, 255).astype(np.uint8)
 
 
 def add_tri_outward(mesh: ProcMesh, pts, uvs, center) -> None:
@@ -531,6 +671,285 @@ def add_cylinder(mesh: ProcMesh, cx: float, y0: float, cz: float, radius: float,
         mesh.faces.append((cb, bot_ring[i0], bot_ring[i1]))
 
 
+def add_frustum(mesh: ProcMesh, cx: float, y0: float, cz: float,
+                r_bottom: float, r_top: float, height: float,
+                segments: int = 32, uv_rect: tuple[float, float, float, float] = (0, 0, 0, 0),
+                cap_top: bool = True, cap_bottom: bool = True) -> None:
+    """圆台（花盆等）：底面半径 r_bottom，顶面半径 r_top，底面中心 (cx,y0,cz)。"""
+    y1 = y0 + height
+    u0, v0, u1, v1 = uv_rect
+    ring_b: list[int] = []
+    ring_t: list[int] = []
+    for i in range(segments + 1):
+        th = 2.0 * math.pi * i / segments
+        s = i / segments
+        us = u0 + (u1 - u0) * s
+        ring_b.append(mesh.add_vertex((cx + r_bottom * math.cos(th), y0, cz + r_bottom * math.sin(th)),
+                                      (us, v1)))
+        ring_t.append(mesh.add_vertex((cx + r_top * math.cos(th), y1, cz + r_top * math.sin(th)),
+                                      (us, v0)))
+    for i in range(segments):
+        mesh.faces.append((ring_b[i], ring_t[i], ring_t[i + 1]))
+        mesh.faces.append((ring_b[i], ring_t[i + 1], ring_b[i + 1]))
+    if cap_top:
+        ct = mesh.add_vertex((cx, y1, cz), ((u0 + u1) * 0.5, (v0 + v1) * 0.5))
+        ring = [mesh.add_vertex((cx + r_top * math.cos(2 * math.pi * i / segments), y1,
+                                 cz + r_top * math.sin(2 * math.pi * i / segments)),
+                                ((u0 + u1) * 0.5, (v0 + v1) * 0.5)) for i in range(segments)]
+        for i in range(segments):
+            mesh.faces.append((ct, ring[(i + 1) % segments], ring[i]))
+    if cap_bottom:
+        cb = mesh.add_vertex((cx, y0, cz), ((u0 + u1) * 0.5, (v0 + v1) * 0.5))
+        ring = [mesh.add_vertex((cx + r_bottom * math.cos(2 * math.pi * i / segments), y0,
+                                 cz + r_bottom * math.sin(2 * math.pi * i / segments)),
+                                ((u0 + u1) * 0.5, (v0 + v1) * 0.5)) for i in range(segments)]
+        for i in range(segments):
+            mesh.faces.append((cb, ring[i], ring[(i + 1) % segments]))
+
+
+def add_leaf(mesh: ProcMesh, origin: tuple[float, float, float], dir_x: float, dir_z: float,
+             reach_x: float, reach_z: float, peak_y: float, width: float,
+             uv_rect: tuple[float, float, float, float], rows: int = 7, cols: int = 3,
+             cup: float = 0.45) -> None:
+    """一片拱起并下弯的叶片（双面），起点 origin，沿 (dir_x,dir_z) 水平伸展到可达 x/z 半径。"""
+    ox, oy, oz = origin
+    perp_x, perp_z = -dir_z, dir_x
+    u0, v0, u1, v1 = uv_rect
+    grid: list[list[tuple[float, float, float]]] = []
+    for r in range(rows + 1):
+        t = r / float(rows)
+        radial = t ** 0.86
+        x = ox + dir_x * reach_x * radial
+        z = oz + dir_z * reach_z * radial
+        y = oy + (peak_y - oy) * math.sin(math.pi * 0.60 * t)
+        prof = math.sin(math.pi * t) ** 0.55 if 0.0 < t < 1.0 else 0.0
+        halfw = width * 0.5 * max(0.10, prof)
+        row: list[tuple[float, float, float]] = []
+        for c in range(cols + 1):
+            s = (c / float(cols)) * 2.0 - 1.0
+            px = x + perp_x * halfw * s
+            pz = z + perp_z * halfw * s
+            py = y - cup * halfw * (s * s) - 0.12 * halfw * prof * abs(s)
+            row.append((px, py, pz))
+        grid.append(row)
+
+    def uv(c: int, r: int) -> tuple[float, float]:
+        return (u0 + (c / float(cols)) * (u1 - u0),
+                v1 - (r / float(rows)) * (v1 - v0))
+
+    for r in range(rows):
+        for c in range(cols):
+            a, b = grid[r][c], grid[r][c + 1]
+            d, e = grid[r + 1][c], grid[r + 1][c + 1]
+            uva, uvb, uvd, uve = uv(c, r), uv(c + 1, r), uv(c, r + 1), uv(c + 1, r + 1)
+            mesh.add_tri_unshared([a, b, e], [uva, uvb, uve])
+            mesh.add_tri_unshared([a, e, d], [uva, uve, uvd])
+            mesh.add_tri_unshared([a, e, b], [uva, uve, uvb])
+            mesh.add_tri_unshared([a, d, e], [uva, uvd, uve])
+
+
+def add_banana(mesh: ProcMesh, width: float, depth: float, height: float,
+               segments_len: int = 14, segments_around: int = 10,
+               uv_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)) -> None:
+    """月牙形香蕉：沿 X 轴长度 width、在 XZ 平面弯曲 depth、竖直截面高 height（底面 y=0）。"""
+    w, d, h = float(width), float(depth), float(height)
+    u0, v0, u1, v1 = uv_rect
+
+    def center(t: float) -> np.ndarray:
+        x = (t - 0.5) * 0.94 * w
+        z = 0.44 * d * ((2.0 * t - 1.0) ** 2 - 0.5)
+        return np.array([x, 0.0, z], dtype=np.float64)
+
+    def tangent(t: float) -> np.ndarray:
+        e = 1e-3
+        tv = center(min(1.0, t + e)) - center(max(0.0, t - e))
+        n = float(np.linalg.norm(tv))
+        if n < 1e-9:
+            return np.array([1.0, 0.0, 0.0])
+        return tv / n
+
+    rings: list[list[int]] = []
+    centers3: list[np.ndarray] = []
+    for i in range(segments_len + 1):
+        t = i / float(segments_len)
+        c = center(t)
+        tan = tangent(t)
+        side = np.array([tan[2], 0.0, -tan[0]], dtype=np.float64)
+        side /= max(float(np.linalg.norm(side)), 1e-9)
+        prof = math.sin(math.pi * t) ** 0.42 if 0.0 < t < 1.0 else 0.0
+        prof = max(0.08, prof)
+        ry = 0.5 * h * prof * (0.78 + 0.22 * math.sin(math.pi * t))
+        rs = 0.21 * d * prof * (0.80 + 0.20 * math.sin(math.pi * t))
+        c3 = c + np.array([0.0, ry, 0.0])
+        centers3.append(c3)
+        row: list[int] = []
+        for j in range(segments_around + 1):
+            phi = 2.0 * math.pi * j / segments_around
+            p = c3 + np.array([0.0, ry * math.cos(phi), 0.0]) + side * (rs * math.sin(phi))
+            p[1] = max(0.0, p[1])
+            s = j / float(segments_around)
+            row.append(mesh.add_vertex(p, (u0 + (u1 - u0) * t, v0 + (v1 - v0) * s)))
+        rings.append(row)
+    for i in range(segments_len):
+        for j in range(segments_around):
+            a, b = rings[i][j], rings[i][j + 1]
+            d1, e1 = rings[i + 1][j], rings[i + 1][j + 1]
+            mesh.faces.append((a, d1, e1))
+            mesh.faces.append((a, e1, b))
+    # 两端封口（很小的锥面）
+    for idx, rev in ((0, True), (segments_len, False)):
+        c_idx = mesh.add_vertex(tuple(centers3[idx]), ((u0 + u1) * 0.5, (v0 + v1) * 0.5))
+        row = rings[idx]
+        for j in range(segments_around):
+            a, b = row[j], row[j + 1]
+            mesh.faces.append((c_idx, b, a) if rev else (c_idx, a, b))
+
+
+def add_keyboard_keys(mesh: ProcMesh, width: float, depth: float, base_top: float, top_y: float,
+                      uv_top_rect: tuple[float, float, float, float],
+                      uv_key_side: tuple[float, float, float, float]) -> None:
+    """在键盘底座顶面生成 3D 键帽（与 make_keyboard_texture(full=True) 的分数网格对齐）。"""
+    w, d = float(width), float(depth)
+    mx, my = 0.045 * w, 0.075 * d
+    usable_w, usable_d = w - 2 * mx, d - 2 * my
+    cw = usable_w / KEYBOARD_COLS
+    ch = usable_d / KEYBOARD_ROWS
+    u0, v0, u1, v1 = uv_top_rect
+    suv = _uv_side(uv_key_side)
+    for r, c, span in keyboard_key_cells():
+        cell_x0 = -w / 2.0 + mx + c * cw
+        cell_x1 = cell_x0 + span * cw
+        cell_z0 = -d / 2.0 + my + r * ch
+        cell_z1 = cell_z0 + ch
+        gx, gz = 0.10 * cw, 0.14 * ch
+        x0, x1 = cell_x0 + gx, cell_x1 - gx
+        z0, z1 = cell_z0 + gz, cell_z1 - gz
+        if x1 - x0 < 0.12 or z1 - z0 < 0.12:
+            continue
+        yb, yt = base_top, top_y
+        # 纹理像素分数范围（图像上方 = 后方 -Z）
+        fx0 = (x0 + w / 2.0) / w
+        fx1 = (x1 + w / 2.0) / w
+        fy0 = (z0 + d / 2.0) / d
+        fy1 = (z1 + d / 2.0) / d
+        tu0, tu1 = u0 + fx0 * (u1 - u0), u0 + fx1 * (u1 - u0)
+        tv0, tv1 = v0 + fy0 * (v1 - v0), v0 + fy1 * (v1 - v0)
+        A = (x0, yb, z0); B = (x1, yb, z0); C = (x1, yb, z1); D = (x0, yb, z1)
+        E = (x0, yt, z0); F = (x1, yt, z0); G = (x1, yt, z1); H = (x0, yt, z1)
+        # 顶面：TL(-x,-z) -> (tu0,tv0)
+        mesh.add_quad_unshared([E, H, G, F], [(tu0, tv0), (tu0, tv1), (tu1, tv1), (tu1, tv0)])
+        mesh.add_quad_unshared([D, C, G, H], suv)  # +Z
+        mesh.add_quad_unshared([B, A, E, F], suv)  # -Z
+        mesh.add_quad_unshared([C, B, F, G], suv)  # +X
+        mesh.add_quad_unshared([A, D, H, E], suv)  # -X
+
+
+def add_torus_arc(mesh: ProcMesh, cx: float, cy: float, cz: float, radius: float, tube_r: float,
+                  theta0: float, theta1: float, steps: int = 10, tube_seg: int = 8,
+                  uv_rect: tuple[float, float, float, float] = (0, 0, 0, 0)) -> None:
+    """X-Y 平面内的圆弧把手（圆管截面），用于马克杯手柄。"""
+    u0, v0, u1, v1 = uv_rect
+    centers: list[np.ndarray] = []
+    for i in range(steps + 1):
+        th = theta0 + (theta1 - theta0) * i / steps
+        centers.append(np.array([cx + radius * math.cos(th), cy + radius * math.sin(th), cz]))
+    for i in range(steps):
+        th0 = theta0 + (theta1 - theta0) * i / steps
+        th1 = theta0 + (theta1 - theta0) * (i + 1) / steps
+        for j in range(tube_seg):
+            ph0 = 2.0 * math.pi * j / tube_seg
+            ph1 = 2.0 * math.pi * (j + 1) / tube_seg
+
+            def ring_pt(idx: int, ph: float) -> np.ndarray:
+                th = th0 if idx == 0 else th1
+                tan = np.array([-math.sin(th), math.cos(th), 0.0])
+                e1 = np.array([0.0, 0.0, 1.0])
+                e2 = np.cross(tan, e1)
+                e2 /= max(float(np.linalg.norm(e2)), 1e-9)
+                c = centers[i if idx == 0 else i + 1]
+                return c + tube_r * (math.cos(ph) * e1 + math.sin(ph) * e2)
+
+            p00, p01 = ring_pt(0, ph0), ring_pt(0, ph1)
+            p10, p11 = ring_pt(1, ph0), ring_pt(1, ph1)
+            mid = (centers[i] + centers[i + 1]) * 0.5
+            ua = u0 + (u1 - u0) * (i / steps)
+            ub = u0 + (u1 - u0) * ((i + 1) / steps)
+            va = v0 + (v1 - v0) * (j / tube_seg)
+            vb = v0 + (v1 - v0) * ((j + 1) / tube_seg)
+            mesh.add_quad_outward([p00, p10, p11, p01],
+                                  [(ua, va), (ub, va), (ub, vb), (ua, vb)], mid)
+
+
+def add_mug(mesh: ProcMesh, radius: float, height: float, segments: int = 32,
+            uv_wall: tuple[float, float, float, float] = (0, 0, 0, 0),
+            uv_inner: tuple[float, float, float, float] = (0, 0, 0, 0)) -> None:
+    """带内腔、杯口厚度与把手的马克杯（底面中心原点，底面 y=0）。"""
+    r, h = float(radius), float(height)
+    ri = r * 0.86
+    # 外壁（共享顶点、平滑着色）
+    ring_b: list[int] = []
+    ring_t: list[int] = []
+    for i in range(segments + 1):
+        th = 2.0 * math.pi * i / segments
+        s = i / segments
+        u = uv_wall[0] + (uv_wall[2] - uv_wall[0]) * s
+        ring_b.append(mesh.add_vertex((r * math.cos(th), 0.0, r * math.sin(th)), (u, uv_wall[3])))
+        ring_t.append(mesh.add_vertex((r * math.cos(th), h, r * math.sin(th)), (u, uv_wall[1])))
+    for i in range(segments):
+        mesh.faces.append((ring_b[i], ring_t[i], ring_t[i + 1]))
+        mesh.faces.append((ring_b[i], ring_t[i + 1], ring_b[i + 1]))
+    # 外底盖 (-Y)
+    cb = mesh.add_vertex((0.0, 0.0, 0.0), ((uv_wall[0] + uv_wall[2]) * 0.5, (uv_wall[1] + uv_wall[3]) * 0.5))
+    base_ring = [mesh.add_vertex((r * math.cos(2 * math.pi * i / segments), 0.0,
+                                  r * math.sin(2 * math.pi * i / segments)),
+                                 ((uv_wall[0] + uv_wall[2]) * 0.5, (uv_wall[1] + uv_wall[3]) * 0.5))
+                 for i in range(segments)]
+    for i in range(segments):
+        mesh.faces.append((cb, base_ring[i], base_ring[(i + 1) % segments]))
+    # 杯口圆环（+Y，外半径 r 与内半径 ri 之间）
+    for i in range(segments):
+        th0 = 2.0 * math.pi * i / segments
+        th1 = 2.0 * math.pi * (i + 1) / segments
+        p0 = (r * math.cos(th0), h, r * math.sin(th0))
+        p1 = (r * math.cos(th1), h, r * math.sin(th1))
+        q0 = (ri * math.cos(th0), h, ri * math.sin(th0))
+        q1 = (ri * math.cos(th1), h, ri * math.sin(th1))
+        s0, s1 = i / float(segments), (i + 1) / float(segments)
+        uva = (uv_wall[0] + (uv_wall[2] - uv_wall[0]) * s0, uv_wall[1])
+        uvb = (uv_wall[0] + (uv_wall[2] - uv_wall[0]) * s1, uv_wall[1])
+        uvq0 = (uv_wall[0] + (uv_wall[2] - uv_wall[0]) * s0, uv_wall[1] + 0.015)
+        uvq1 = (uv_wall[0] + (uv_wall[2] - uv_wall[0]) * s1, uv_wall[1] + 0.015)
+        mesh.add_quad_outward([q0, q1, p1, p0], [uvq0, uvq1, uvb, uva], (0.0, h - 1.0, 0.0))
+    # 内壁（法线朝轴心）
+    y_in = min(0.8, h * 0.15)
+    ib: list[int] = []
+    it: list[int] = []
+    for i in range(segments + 1):
+        th = 2.0 * math.pi * i / segments
+        s = i / segments
+        u = uv_inner[0] + (uv_inner[2] - uv_inner[0]) * s
+        ib.append(mesh.add_vertex((ri * math.cos(th), y_in, ri * math.sin(th)), (u, uv_inner[3])))
+        it.append(mesh.add_vertex((ri * math.cos(th), h - 0.02, ri * math.sin(th)), (u, uv_inner[1])))
+    for i in range(segments):
+        # 与圆柱相反的绕序 -> 法线指向内
+        mesh.faces.append((ib[i], ib[i + 1], it[i + 1]))
+        mesh.faces.append((ib[i], it[i + 1], it[i]))
+    # 内底（+Y）
+    ci = mesh.add_vertex((0.0, y_in, 0.0), ((uv_inner[0] + uv_inner[2]) * 0.5, (uv_inner[1] + uv_inner[3]) * 0.5))
+    in_ring = [mesh.add_vertex((ri * math.cos(2 * math.pi * i / segments), y_in,
+                                ri * math.sin(2 * math.pi * i / segments)),
+                               ((uv_inner[0] + uv_inner[2]) * 0.5, (uv_inner[1] + uv_inner[3]) * 0.5))
+               for i in range(segments)]
+    for i in range(segments):
+        mesh.faces.append((ci, in_ring[(i + 1) % segments], in_ring[i]))
+    # 手柄：位于 +X 侧（含在 footprint 直径内）
+    tube_r = max(0.24, min(0.55, 0.13 * r))
+    R = max(0.35 * r, r * 0.45 - max(0.0, tube_r - 0.13 * r))
+    add_torus_arc(mesh, cx=r * 0.42, cy=0.52 * h, cz=0.0, radius=R, tube_r=tube_r,
+                  theta0=-math.pi * 0.5, theta1=math.pi * 0.5, steps=10, tube_seg=8,
+                  uv_rect=uv_wall)
+
+
 def add_ellipsoid(mesh: ProcMesh, cx: float, y0: float, cz: float,
                   rx: float, ry: float, rz: float,
                   segments: int = 32, rings: int = 14) -> None:
@@ -585,6 +1004,8 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
 
     参数：
         shape: 'box' | 'tissue_box' | 'desk' | 'laptop' | 'cylinder' | 'ellipsoid'
+               | 'book' | 'phone' | 'mouse' | 'monitor' | 'keyboard' | 'plant'
+               | 'banana' | 'mug'
         dims:  cm 尺寸，见各分支
         textures: {'top': BGR数组, 'screen': BGR数组, ...}（可选，缺失则用程序化默认纹理）
         style: {'color': (r,g,b), 'ks': float, 'ns': float, 'screen_tilt_deg': float, ...}
@@ -746,6 +1167,198 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
                 "kd": style.get("color", (0.26, 0.27, 0.29)),
                 "ks": float(style.get("ks", 0.30)), "ns": float(style.get("ns", 45.0))}
 
+    # ---------------- monitor ----------------
+    if shape == "monitor":
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        scr_img = textures.get("screen")
+        if scr_img is None:
+            scr_img = make_default_screen_texture((768, 432))
+        top_img = textures.get("top")
+        if top_img is not None:
+            # 用俯拍裁剪的亮度估计深色外壳色，避免把桌面木色误当显示器颜色
+            mr, mg, mb = mean_rgb_bgr01(top_img)
+            lum = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb
+            shade = min(0.30, max(0.10, lum * 0.48))
+            shell_rgb = (shade, shade, shade * 1.06)
+        else:
+            shell_rgb = (0.14, 0.14, 0.16)
+        atlas = Atlas(1536, 512, bg_bgr=(64, 64, 64))
+        scr_rect = atlas.place(scr_img, (0, 0, 768, 432))
+        bezel_rect = atlas.solid(shell_rgb, (768, 0, 1024, 512), shade=0.82)
+        back_rect = atlas.solid(shell_rgb, (1024, 0, 1280, 512), shade=0.94)
+        stand_rect = atlas.place(make_gradient_side(shell_rgb), (1280, 0, 1536, 512))
+        mesh = ProcMesh()
+        base_h = min(1.5, max(0.7, 0.06 * h))
+        base_w = w * 0.56
+        base_d = d * 0.72
+        add_beveled_box(mesh, -base_w / 2, base_w / 2, 0.0, base_h, -base_d / 2, base_d / 2,
+                        bevel=min(0.22, 0.35 * base_h), uv_top=stand_rect, uv_side=stand_rect,
+                        uv_bottom=stand_rect, uv_chamfer=stand_rect)
+        tilt_deg = float(style.get("screen_tilt_deg", dims.get("screen_tilt_deg", 6.0)))
+        tilt = math.radians(tilt_deg)
+        up = np.array([0.0, math.cos(tilt), -math.sin(tilt)])
+        normal = np.array([0.0, math.sin(tilt), math.cos(tilt)])
+        z_p = -d * 0.10
+        panel_bottom = base_h + max(1.2, 0.12 * h)
+        panel_h = max(1.0, (h - panel_bottom) / max(math.cos(tilt), 0.2))
+        sw = w * 0.96
+        panel_thick = 0.9
+        LB = np.array([-sw / 2, panel_bottom, z_p])
+        RB = np.array([sw / 2, panel_bottom, z_p])
+        RT = RB + up * panel_h
+        LT = LB + up * panel_h
+        front = [LB, RB, RT, LT]
+        back = [p - normal * panel_thick for p in front]
+        center_panel = (LB + RB + RT + LT) / 4.0 - normal * (panel_thick * 0.5)
+        fx0, fx1, fy0, fy1 = 0.035, 0.965, 0.065, 0.955
+
+        def _mon_pt(fx: float, fy: float) -> np.ndarray:
+            bottom = LB + (RB - LB) * fx
+            top = LT + (RT - LT) * fx
+            return bottom * (1.0 - fy) + top * fy
+
+        BL_i, BR_i = _mon_pt(fx0, fy0), _mon_pt(fx1, fy0)
+        TR_i, TL_i = _mon_pt(fx1, fy1), _mon_pt(fx0, fy1)
+        mesh.add_quad_unshared([BL_i, BR_i, TR_i, TL_i], _uv_side(scr_rect))
+        bezel_uv = _uv_side(bezel_rect)
+        mesh.add_quad_outward([LB, RB, BR_i, BL_i], bezel_uv, center_panel)
+        mesh.add_quad_outward([TL_i, TR_i, RT, LT], bezel_uv, center_panel)
+        mesh.add_quad_outward([LB, BL_i, TL_i, LT], bezel_uv, center_panel)
+        mesh.add_quad_outward([BR_i, RB, RT, TR_i], bezel_uv, center_panel)
+        uvs_back = _uv_side(back_rect)
+        mesh.add_quad_unshared([back[3], back[2], back[1], back[0]],
+                               [uvs_back[3], uvs_back[2], uvs_back[1], uvs_back[0]])
+        for i, j in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            mesh.add_quad_outward([front[i], front[j], back[j], back[i]], bezel_uv, center_panel)
+        # 支架立柱：位于屏幕背面中央，连接底座与屏幕中上部
+        neck_w = max(1.6, min(6.0, 0.12 * w))
+        neck_d = max(1.2, min(3.2, 0.14 * d))
+        neck_z = z_p - panel_thick - 0.55 * neck_d
+        neck_top = panel_bottom + 0.38 * panel_h * math.cos(tilt)
+        add_beveled_box(mesh, -neck_w / 2, neck_w / 2, base_h * 0.80, neck_top,
+                        neck_z - neck_d / 2, neck_z + neck_d / 2,
+                        bevel=min(0.18, 0.22 * neck_w), uv_top=stand_rect, uv_side=stand_rect,
+                        uv_bottom=stand_rect, uv_chamfer=stand_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", shell_rgb),
+                "ks": float(style.get("ks", 0.28)), "ns": float(style.get("ns", 42.0))}
+
+    # ---------------- keyboard ----------------
+    if shape == "keyboard":
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        if top_img is None:
+            top_img = make_keyboard_texture((768, 512), full=True)
+        mean_rgb = mean_rgb_bgr01(top_img)
+        # 俯拍裁剪若偏亮，键帽仍取偏深的灰黑
+        deck_rgb = tuple(min(0.45, max(0.06, c * 0.58)) for c in mean_rgb)
+        atlas = Atlas(1536, 512, bg_bgr=(128, 128, 128))
+        top_rect = atlas.place(top_img, (0, 0, 768, 512))
+        side_rect = atlas.place(make_gradient_side(tuple(c * 0.78 for c in deck_rgb),
+                                                   top_shade=1.04, bottom_shade=0.80),
+                                (768, 0, 1024, 512))
+        key_side_rect = atlas.solid(tuple(min(1.0, c * 0.80 + 0.02) for c in deck_rgb),
+                                    (1024, 0, 1280, 512), shade=0.92)
+        chamfer_rect = atlas.solid(tuple(c * 0.88 for c in deck_rgb), (1280, 0, 1536, 512))
+        base_h = h * 0.70
+        mesh = ProcMesh()
+        add_beveled_box(mesh, -w / 2, w / 2, 0.0, base_h, -d / 2, d / 2,
+                        bevel=min(0.20, 0.35 * base_h), uv_top=top_rect, uv_side=side_rect,
+                        uv_bottom=side_rect, uv_chamfer=chamfer_rect)
+        add_keyboard_keys(mesh, w, d, base_h, h, top_rect, key_side_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", deck_rgb),
+                "ks": float(style.get("ks", 0.18)), "ns": float(style.get("ns", 28.0))}
+
+    # ---------------- plant ----------------
+    if shape == "plant":
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        leaf_rgb = DEFAULT_COLORS_RGB["plant"]
+        if top_img is not None:
+            px = top_img.reshape(-1, 3).astype(np.float32) / 255.0  # BGR
+            b, g, r = px[:, 0], px[:, 1], px[:, 2]
+            sel = (g > r * 1.04) & (g > b * 1.06) & (g > 0.16)
+            if float(sel.mean()) > 0.02:
+                mr, mg, mb = px[sel].mean(axis=0)[::-1]
+                leaf_rgb = (float(np.clip(mr * 0.95, 0.08, 0.85)),
+                            float(np.clip(mg * 1.08, 0.18, 0.90)),
+                            float(np.clip(mb * 0.90, 0.05, 0.70)))
+        atlas = Atlas(768, 512)
+        leaf_rect = atlas.place(make_leaf_texture(leaf_rgb, (256, 512)), (0, 0, 256, 512))
+        pot_rect = atlas.place(make_pot_texture((256, 512)), (256, 0, 512, 512))
+        soil_rect = atlas.place(make_soil_texture((256, 512)), (512, 0, 768, 512))
+        mesh = ProcMesh()
+        pot_r = min(w, d) * 0.28
+        pot_h = max(1.6, h * 0.36)
+        rim_h = max(0.45, 0.11 * pot_h)
+        body_h = max(0.8, pot_h - rim_h)
+        add_frustum(mesh, 0.0, 0.0, 0.0, pot_r * 0.80, pot_r, body_h,
+                    segments=32, uv_rect=pot_rect, cap_top=False, cap_bottom=True)
+        add_cylinder(mesh, 0.0, body_h - 0.02, 0.0, pot_r * 1.045, rim_h + 0.02,
+                     segments=32, uv_rect=pot_rect)
+        add_cylinder(mesh, 0.0, pot_h - 0.28, 0.0, pot_r * 0.90, 0.42,
+                     segments=28, uv_rect=soil_rect)
+        origin = (0.0, pot_h, 0.0)
+        n_leaves = 11
+        for i in range(n_leaves):
+            ang = 2.0 * math.pi * i / n_leaves + 0.22 * math.sin(i * 2.3)
+            dx, dz = math.cos(ang), math.sin(ang)
+            scale_len = 0.72 + 0.26 * ((i * 5) % 7) / 6.0
+            reach_x = w * 0.47 * scale_len
+            reach_z = d * 0.47 * scale_len
+            leaf_w = min(w, d) * 0.115 * (0.85 + 0.25 * ((i * 3) % 4) / 3.0)
+            add_leaf(mesh, origin, dx, dz, reach_x, reach_z, peak_y=h, width=leaf_w,
+                     uv_rect=leaf_rect, rows=7, cols=3, cup=0.55)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", leaf_rgb),
+                "ks": float(style.get("ks", 0.12)), "ns": float(style.get("ns", 18.0))}
+
+    # ---------------- banana ----------------
+    if shape == "banana":
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        skin_rgb = DEFAULT_COLORS_RGB["banana"]
+        if top_img is not None:
+            px = top_img.reshape(-1, 3).astype(np.float32) / 255.0
+            b, g, r = px[:, 0], px[:, 1], px[:, 2]
+            sel = (r > 0.42) & (g > 0.30) & (r > b * 1.25) & (g > b * 1.05)
+            if float(sel.mean()) > 0.02:
+                mr, mg, mb = px[sel].mean(axis=0)[::-1]
+                # 与默认香蕉黄混合，避免裁到偏暗区域时变成褐色
+                skin_rgb = (float(np.clip(0.35 * mr + 0.65 * skin_rgb[0], 0.55, 0.98)),
+                            float(np.clip(0.35 * mg + 0.65 * skin_rgb[1], 0.45, 0.92)),
+                            float(np.clip(0.35 * mb + 0.65 * skin_rgb[2], 0.10, 0.48)))
+        atlas = Atlas(768, 512)
+        skin_rect = atlas.place(make_banana_texture(skin_rgb, (768, 512)), (0, 0, 768, 512))
+        mesh = ProcMesh()
+        add_banana(mesh, w, d, h, segments_len=int(style.get("segments_len", 14)),
+                   segments_around=int(style.get("segments_around", 10)), uv_rect=skin_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", skin_rgb),
+                "ks": float(style.get("ks", 0.22)), "ns": float(style.get("ns", 32.0))}
+
+    # ---------------- mug ----------------
+    if shape == "mug":
+        r = float(dims["radius"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        base_rgb = DEFAULT_COLORS_RGB["mug"]
+        if top_img is not None:
+            mean_rgb = mean_rgb_bgr01(top_img)
+            lum = 0.2126 * mean_rgb[0] + 0.7152 * mean_rgb[1] + 0.0722 * mean_rgb[2]
+            if 0.12 < lum < 0.95:
+                base_rgb = tuple(0.55 * c + 0.45 * base_rgb[i] for i, c in enumerate(mean_rgb))
+        atlas = Atlas(512, 512, bg_bgr=(128, 128, 128))
+        wall_rect = atlas.place(make_ceramic_texture(base_rgb, (256, 512)), (0, 0, 256, 512))
+        inner_rgb = tuple(c * 0.45 for c in base_rgb)
+        inner_rect = atlas.solid(inner_rgb, (256, 0, 512, 512), shade=0.90)
+        mesh = ProcMesh()
+        add_mug(mesh, r, h, segments=int(style.get("segments", 32)),
+                uv_wall=wall_rect, uv_inner=inner_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", base_rgb),
+                "ks": float(style.get("ks", 0.38)), "ns": float(style.get("ns", 60.0))}
+
     # ---------------- mouse ----------------
     if shape == "mouse":
         w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
@@ -788,7 +1401,7 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
 # 默认尺寸/材质参数表（当 objects_spec.json / 检测都没有给出时使用）
 DEFAULT_HEIGHTS_CM: dict[str, float] = {
     "laptop": 2.0, "book": 2.0, "phone": 0.8, "tissue_box": 9.0,
-    "mug": 9.5, "cup": 9.5, "mouse": 3.5, "keyboard": 1.5,
+    "mug": 9.5, "cup": 9.5, "mouse": 3.5, "keyboard": 1.8, "monitor": 32.0,
     "bottle": 22.0, "bowl": 5.0, "apple": 7.5, "orange": 7.5, "banana": 3.5,
     "clock": 12.0, "vase": 16.0, "plant": 18.0, "toy": 10.0,
     "remote": 2.0, "scissors": 1.0, "default": 5.0,
@@ -797,7 +1410,8 @@ DEFAULT_HEIGHTS_CM: dict[str, float] = {
 DEFAULT_COLORS_RGB: dict[str, tuple[float, float, float]] = {
     "laptop": (0.26, 0.27, 0.29), "book": (0.62, 0.28, 0.22), "phone": (0.10, 0.11, 0.14),
     "tissue_box": (0.86, 0.86, 0.84), "mug": (0.80, 0.80, 0.82), "cup": (0.80, 0.80, 0.82),
-    "mouse": (0.24, 0.24, 0.27), "keyboard": (0.22, 0.22, 0.24), "bottle": (0.55, 0.70, 0.82),
+    "mouse": (0.24, 0.24, 0.27), "keyboard": (0.22, 0.22, 0.24), "monitor": (0.14, 0.14, 0.16),
+    "bottle": (0.55, 0.70, 0.82),
     "bowl": (0.85, 0.85, 0.88), "apple": (0.78, 0.18, 0.16), "orange": (0.90, 0.52, 0.12),
     "banana": (0.92, 0.84, 0.25), "clock": (0.30, 0.30, 0.33), "vase": (0.55, 0.62, 0.72),
     "plant": (0.25, 0.55, 0.28), "toy": (0.85, 0.55, 0.30), "remote": (0.15, 0.15, 0.17),
@@ -811,6 +1425,14 @@ def infer_shape(label: str, explicit_shape: str | None = None) -> str:
     lb = (label or "").lower()
     if lb in ("laptop", "notebook_pc"):
         return "laptop"
+    if "monitor" in lb or "display" in lb or "显示器" in lb or "屏幕" in lb or lb == "tv":
+        return "monitor"
+    if "keyboard" in lb or "键盘" in lb:
+        return "keyboard"
+    if "plant" in lb or "绿植" in lb or "盆栽" in lb or "花" in lb:
+        return "plant"
+    if "banana" in lb or "香蕉" in lb:
+        return "banana"
     if "tissue" in lb or "纸巾" in lb:
         return "tissue_box"
     if "book" in lb or "书" in lb:
@@ -818,10 +1440,10 @@ def infer_shape(label: str, explicit_shape: str | None = None) -> str:
     if "phone" in lb or "手机" in lb:
         return "phone"
     if "mug" in lb or "cup" in lb or "杯" in lb:
-        return "cylinder"
+        return "mug"
     if "mouse" in lb or "鼠标" in lb:
         return "mouse"
-    if "bottle" in lb or "bottle" in lb:
+    if "bottle" in lb or "vase" in lb or "jar" in lb:
         return "cylinder"
     if "apple" in lb or "orange" in lb or "fruit" in lb:
         return "ellipsoid"

@@ -24,7 +24,7 @@ from .geometry import (
     obb_overlap,
     wrap_angle_deg,
 )
-from .homography import bbox_to_world_footprint, polygon_to_world_footprint
+from .homography import apply_homography, bbox_to_world_footprint, polygon_to_world_footprint
 from .procedural import (
     DEFAULT_COLORS_RGB,
     DEFAULT_HEIGHTS_CM,
@@ -130,7 +130,11 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
             h = DEFAULT_HEIGHTS_CM["mouse"]
         dims["height"] = float(h)
         return float(h), dims
-    if shape == "cylinder":
+    if shape in ("monitor", "keyboard", "plant", "banana"):
+        h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(shape, DEFAULT_HEIGHTS_CM["default"]))
+        dims["height"] = h
+        return h, dims
+    if shape in ("cylinder", "mug"):
         r = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 9.5))
         dims.update({"radius": width / 2.0, "height": r})
         return r, dims
@@ -186,6 +190,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         fp = None
         matched_det = None
         matched_manual = None
+        mask_polygon_world: list[list[float]] | None = None
 
         # 1) 人工补标优先（按 id / label）
         for k in (_norm(oid), _norm(label)):
@@ -219,9 +224,12 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             used_mask = False
             if poly is not None:
                 try:
-                    fp = polygon_to_world_footprint(np.asarray(poly), H_img_to_world)
+                    poly_arr = np.asarray(poly, dtype=np.float64)
+                    fp = polygon_to_world_footprint(poly_arr, H_img_to_world)
                     used_mask = True
                     fp.source = "mask"
+                    poly_world = apply_homography(H_img_to_world, poly_arr)
+                    mask_polygon_world = np.round(poly_world, 3).tolist()
                 except Exception:
                     fp = None
             if fp is None:
@@ -233,6 +241,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 warnings.append(f"{oid}: 检测足迹异常 ({fp.width:.1f}x{fp.depth:.1f} cm)，改用检测框")
                 fp = bbox_to_world_footprint(matched_det["bbox"], H_img_to_world)
                 fp.source = "bbox"
+                mask_polygon_world = None
         else:
             # 4) 规格文件直接给定的兜底位置/尺寸（或默认占位）
             fb_pos = obj.get("fallback_position_cm") or position_overrides.get(_norm(oid))
@@ -360,6 +369,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             "yaw_deg": float(fp.yaw_deg),
             "footprint_source": fp.source,
             "measured_from": measured_from,
+            "mask_polygon_world": mask_polygon_world,
             "needs_review": bool(needs_review),
             "adjustments_cm": [0.0, 0.0],
             "scale_basis": obj.get("scale_basis", ""),
