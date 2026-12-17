@@ -216,6 +216,40 @@ class TestLayout(unittest.TestCase):
         # 同投影的叠放书不应被判为碰撞
         self.assertEqual(layout["collisions_remaining"], [])
 
+    def test_circular_and_plant_collision_footprints(self):
+        """圆形容器按圆直径统一足迹；盆栽碰撞/贴边只用花盆底座，叶片可探出。"""
+        from tabletop_pipeline.layout import solve_layout
+
+        H = self._identity_corners_H()
+        spec = self._base_spec([
+            {"id": "vase", "label": "vase", "shape": "vase", "height_cm": 13.0},
+            {"id": "plant", "label": "plant", "shape": "plant", "height_cm": 16.0},
+        ])
+        ann = {"manual_boxes": [
+            # 人工框把圆瓶拉成 29x21 的扁矩形；把盆栽放在贴近左边界处
+            {"id": "vase", "label": "vase", "bbox": self._world_bbox_px(10.0, 0.0, 29.0, 21.0, 0.0), "yaw_deg": 0.0},
+            {"id": "plant", "label": "plant", "bbox": self._world_bbox_px(-57.0, -8.0, 21.0, 18.0, 0.0), "yaw_deg": 0.0},
+        ]}
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".", max_iters=10)
+        objs = {o["id"]: o for o in layout["objects"]}
+        vase = objs["vase"]
+        expected_d = 2.0 * min(10.5, 0.58 * 13.0)
+        self.assertAlmostEqual(vase["width_cm"], expected_d, delta=0.05)
+        self.assertAlmostEqual(vase["depth_cm"], expected_d, delta=0.05)
+        self.assertAlmostEqual(vase["collision_width_cm"], expected_d, delta=0.05)
+        plant = objs["plant"]
+        self.assertAlmostEqual(plant["width_cm"], 21.0, delta=0.2)
+        self.assertAlmostEqual(plant["depth_cm"], 18.0, delta=0.2)
+        self.assertAlmostEqual(plant["collision_width_cm"], 10.8, delta=0.2)
+        self.assertAlmostEqual(plant["collision_depth_cm"], 10.8, delta=0.2)
+        # 边界夹取只要求花盆底座在桌内，允许叶片略微探出
+        x0, _, x1, _ = footprint_aabb(plant["center_xz_cm"][0], plant["center_xz_cm"][1],
+                                      plant["collision_width_cm"], plant["collision_depth_cm"],
+                                      plant["yaw_deg"])
+        self.assertGreaterEqual(x0, -60.4)
+        self.assertLessEqual(x1, 60.4)
+        self.assertEqual(layout["collisions_remaining"], [])
+
     def test_collision_push_and_boundary_clamp(self):
         from tabletop_pipeline.layout import solve_layout
 

@@ -135,9 +135,13 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
         dims["height"] = h
         return h, dims
     if shape in ("cylinder", "mug", "vase"):
-        r = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 9.5))
-        dims.update({"radius": width / 2.0, "height": r})
-        return r, dims
+        h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 9.5))
+        # 圆形容器按圆直径统一 X/Z 足迹（取较小边，避免人工框把圆瓶拉成扁椭圆）
+        r = 0.5 * min(float(width), float(depth))
+        if shape == "vase":
+            r = min(r, 0.58 * h)  # 保持花瓶细高比例，也同步缩小碰撞/边界足迹
+        dims.update({"radius": r, "height": h, "width": 2.0 * r, "depth": 2.0 * r})
+        return h, dims
     if shape == "ellipsoid":
         h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(label, 5.0))
         dims.update({"rx": width / 2.0, "ry": h / 2.0, "rz": depth / 2.0})
@@ -349,6 +353,19 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                     asset_path = None
         if not external:
             height_cm, proc_dims = _procedural_dims_and_height(obj, fp.width, fp.depth)
+            if shape in ("cylinder", "mug", "vase"):
+                # 程序化几何是圆形的，足迹也统一成等直径圆的外接方形，避免碰撞检测用拉长矩形
+                diameter = 2.0 * float(proc_dims.get("radius", 0.5 * min(fp.width, fp.depth)))
+                fp.width = fp.depth = diameter
+                proc_dims["width"] = diameter
+                proc_dims["depth"] = diameter
+
+        # 碰撞/边界使用的有效底座足迹：盆栽叶片可自然探出，只按花盆底座（约 0.60×最小叶展）参与碰撞与贴边
+        if not external and shape == "plant":
+            pot_d = max(2.0, 0.60 * min(fp.width, fp.depth))
+            collision_w, collision_d = pot_d, pot_d
+        else:
+            collision_w, collision_d = fp.width, fp.depth
 
         needs_review = fp.source in ("placeholder",)
         entries.append({
@@ -366,6 +383,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             "height_cm": float(height_cm),
             "width_cm": float(fp.width),
             "depth_cm": float(fp.depth),
+            "collision_width_cm": float(collision_w),
+            "collision_depth_cm": float(collision_d),
             "yaw_deg": float(fp.yaw_deg),
             "footprint_source": fp.source,
             "measured_from": measured_from,
@@ -444,7 +463,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         for e in entries:
             cx, cz = e["center_xz_cm"]
             nx, nz, dx, dz = clamp_inside_table(
-                cx, cz, e["width_cm"], e["depth_cm"], e["yaw_deg"], W, D, margin=table_margin_cm)
+                cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                W, D, margin=table_margin_cm)
             if abs(dx) <= 1e-6 and abs(dz) <= 1e-6:
                 # 底面比桌面还大（如错误标注/视差导致），clamp_inside_table 会跳过；
                 # 至少把中心夹回桌面内部，避免物体被推到桌面外。
@@ -457,7 +477,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                     nx, nz = tx, tz
                     if _it == 0:
                         warnings.append(
-                            f"{e['id']}: 底面尺寸 {e['width_cm']:.1f}x{e['depth_cm']:.1f}cm 超出桌面可用范围，"
+                            f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm 超出桌面可用范围，"
                             "无法完全置于桌面内，请检查 2D 框/尺寸是否包含物体高度造成的视差")
             if abs(dx) > 1e-6 or abs(dz) > 1e-6:
                 _move_with_children(e["id"], dx, dz, adjusted)
@@ -466,7 +486,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         def _inside(e: dict[str, Any], dx: float = 0.0, dz: float = 0.0) -> bool:
             x0, z0, x1, z1 = footprint_aabb(
                 e["center_xz_cm"][0] + dx, e["center_xz_cm"][1] + dz,
-                e["width_cm"], e["depth_cm"], e["yaw_deg"])
+                e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"])
             limx = W / 2.0 - table_margin_cm + 1e-6
             limz = D / 2.0 - table_margin_cm + 1e-6
             return x0 >= -limx and x1 <= limx and z0 >= -limz and z1 <= limz
@@ -480,8 +500,9 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 if min(ya1, yb1) - max(ya0, yb0) <= 0.05:
                     continue  # 上下叠放/不接触，不视为碰撞
                 # 若 a 在 b 的支撑链上或反之，也在不同层，不会走到这里
-                res = obb_overlap(tuple(a["center_xz_cm"]), a["width_cm"], a["depth_cm"], a["yaw_deg"],
-                                  tuple(b["center_xz_cm"]), b["width_cm"], b["depth_cm"], b["yaw_deg"])
+                res = obb_overlap(tuple(a["center_xz_cm"]), a["collision_width_cm"], a["collision_depth_cm"],
+                                  a["yaw_deg"], tuple(b["center_xz_cm"]), b["collision_width_cm"],
+                                  b["collision_depth_cm"], b["yaw_deg"])
                 if res is None:
                     continue
                 pen, nrm = res
@@ -532,6 +553,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         e["yaw_deg"] = round(float(e["yaw_deg"]), 3)
         e["width_cm"] = round(float(e["width_cm"]), 3)
         e["depth_cm"] = round(float(e["depth_cm"]), 3)
+        e["collision_width_cm"] = round(float(e["collision_width_cm"]), 3)
+        e["collision_depth_cm"] = round(float(e["collision_depth_cm"]), 3)
         e["height_cm"] = round(float(e["height_cm"]), 3)
         e["base_y_cm"] = round(float(e["base_y_cm"]), 3)
 
@@ -542,8 +565,9 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             a, b = entries[i], entries[j]
             if min(a["top_y_cm"], b["top_y_cm"]) - max(a["base_y_cm"], b["base_y_cm"]) <= 0.05:
                 continue
-            res = obb_overlap(tuple(a["center_xz_cm"]), a["width_cm"], a["depth_cm"], a["yaw_deg"],
-                              tuple(b["center_xz_cm"]), b["width_cm"], b["depth_cm"], b["yaw_deg"])
+            res = obb_overlap(tuple(a["center_xz_cm"]), a["collision_width_cm"], a["collision_depth_cm"],
+                              a["yaw_deg"], tuple(b["center_xz_cm"]), b["collision_width_cm"],
+                              b["collision_depth_cm"], b["yaw_deg"])
             if res is not None and res[0] > 0.05:
                 collisions.append({"a": a["id"], "b": b["id"], "overlap_cm": round(res[0], 2)})
 

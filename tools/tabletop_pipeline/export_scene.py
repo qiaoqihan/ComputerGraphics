@@ -309,6 +309,8 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
                 "center_cm": [round(float(v), 3) for v in center_cm],
                 "yaw_deg": round(yaw_deg, 3),
                 "footprint_cm": [round(entry["width_cm"], 3), round(entry["depth_cm"], 3)],
+                "collision_footprint_cm": [round(entry.get("collision_width_cm", entry["width_cm"]), 3),
+                                           round(entry.get("collision_depth_cm", entry["depth_cm"]), 3)],
                 "height_cm": round(float(entry["height_cm"]), 3),
                 "scale_basis": entry.get("scale_basis", ""),
                 "measured_from": entry.get("measured_from", ""),
