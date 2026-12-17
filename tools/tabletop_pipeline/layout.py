@@ -30,6 +30,7 @@ from .procedural import (
     DEFAULT_HEIGHTS_CM,
     infer_shape,
 )
+from .silhouette_fit import refine_mask_footprint
 
 # 物体标签别名（中文/英文/COCO 语义 -> 统一语义 match key）
 LABEL_ALIASES: dict[str, list[str]] = {
@@ -130,7 +131,20 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
             h = DEFAULT_HEIGHTS_CM["mouse"]
         dims["height"] = float(h)
         return float(h), dims
-    if shape in ("monitor", "keyboard", "plant", "banana"):
+    if shape == "monitor":
+        h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get("monitor", 32.0))
+        aspect = float(obj.get("screen_aspect", 16.0 / 9.0))
+        if not (0.5 <= aspect <= 3.5):
+            aspect = 16.0 / 9.0
+        dims.update({"height": h, "screen_aspect": aspect})
+        # 俯视足迹通常只覆盖显示器底座/支架；屏幕宽度由高度与画幅比例推导，
+        # 也允许 objects_spec 用 screen_width_cm 显式覆盖。
+        if obj.get("screen_width_cm") is not None:
+            dims["screen_width_cm"] = float(obj["screen_width_cm"])
+        if obj.get("screen_tilt_deg") is not None:
+            dims["screen_tilt_deg"] = float(obj["screen_tilt_deg"])
+        return h, dims
+    if shape in ("keyboard", "plant", "banana"):
         h = float(height if height is not None else DEFAULT_HEIGHTS_CM.get(shape, DEFAULT_HEIGHTS_CM["default"]))
         dims["height"] = h
         return h, dims
@@ -177,6 +191,19 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                                               for k, v in (annotations.get("object_size_cm") or {}).items()}
     position_overrides: dict[str, list[float]] = {_norm(k): [float(v[0]), float(v[1])]
                                                   for k, v in (annotations.get("object_position_cm") or {}).items()}
+    # 人工轮廓标注（参考 TabletopGen 的实例 mask 工作流：比 2D 框更贴合不规则物体，
+    # 同时可作为贴图清理 mask，避免把相邻物体/桌面裁进顶层纹理）
+    manual_polygons: dict[str, np.ndarray] = {}
+    for mp in annotations.get("manual_polygons", []) or []:
+        key = mp.get("id") or mp.get("label")
+        pts = mp.get("points") or mp.get("polygon")
+        if not key or not pts:
+            continue
+        arr = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        if len(arr) >= 3:
+            manual_polygons[_norm(key)] = arr
+            if mp.get("yaw_deg") is not None:
+                yaw_overrides[_norm(key)] = float(mp["yaw_deg"])
 
     used_det = set()
     entries: list[dict[str, Any]] = []
@@ -194,21 +221,30 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         fp = None
         matched_det = None
         matched_manual = None
+        matched_manual_poly = None
         mask_polygon_world: list[list[float]] | None = None
+        silhouette_poly_world: np.ndarray | None = None
+        silhouette_fit_info: dict[str, Any] | None = None
 
-        # 1) 人工补标优先（按 id / label）
+        # 1) 人工轮廓标注优先（比 2D 框更贴合不规则形状，来源优先级最高）
         for k in (_norm(oid), _norm(label)):
-            if k in manual_boxes:
-                matched_manual = manual_boxes[k]
+            if k in manual_polygons:
+                matched_manual_poly = manual_polygons[k]
                 break
-        # 2) 或使用指明的 detection 索引/ID
-        if matched_manual is None and obj.get("detection_index") is not None:
+        # 2) 其次人工补标框（按 id / label）
+        if matched_manual_poly is None:
+            for k in (_norm(oid), _norm(label)):
+                if k in manual_boxes:
+                    matched_manual = manual_boxes[k]
+                    break
+        # 3) 或使用指明的 detection 索引/ID
+        if matched_manual_poly is None and matched_manual is None and obj.get("detection_index") is not None:
             di = int(obj["detection_index"])
             if 0 <= di < len(detections):
                 matched_det = detections[di]
                 used_det.add(di)
-        # 3) 否则用 YOLO 检测按语义匹配（取置信度最高且未使用）
-        if matched_manual is None and matched_det is None:
+        # 4) 否则用 YOLO 检测按语义匹配（取置信度最高且未使用）
+        if matched_manual_poly is None and matched_manual is None and matched_det is None:
             cands = [(i, d) for i, d in enumerate(detections)
                      if i not in used_det and _det_matches(d, keys)]
             if cands:
@@ -216,7 +252,14 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 matched_det = cands[0][1]
                 used_det.add(cands[0][0])
 
-        if matched_manual is not None:
+        if matched_manual_poly is not None:
+            fp = polygon_to_world_footprint(matched_manual_poly, H_img_to_world)
+            fp.source = "manual_mask"
+            measured_from = "manual_polygon"
+            poly_world = apply_homography(H_img_to_world, matched_manual_poly)
+            silhouette_poly_world = poly_world
+            mask_polygon_world = np.round(poly_world, 3).tolist()
+        elif matched_manual is not None:
             bbox = matched_manual["bbox"]
             fp = bbox_to_world_footprint(bbox, H_img_to_world)
             fp.source = "manual"
@@ -226,6 +269,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         elif matched_det is not None:
             poly = matched_det.get("mask_polygon")
             used_mask = False
+            poly_world = None
             if poly is not None:
                 try:
                     poly_arr = np.asarray(poly, dtype=np.float64)
@@ -246,8 +290,11 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 fp = bbox_to_world_footprint(matched_det["bbox"], H_img_to_world)
                 fp.source = "bbox"
                 mask_polygon_world = None
+                poly_world = None
+            if used_mask and fp.source == "mask" and poly_world is not None:
+                silhouette_poly_world = poly_world
         else:
-            # 4) 规格文件直接给定的兜底位置/尺寸（或默认占位）
+            # 5) 规格文件直接给定的兜底位置/尺寸（或默认占位）
             fb_pos = obj.get("fallback_position_cm") or position_overrides.get(_norm(oid))
             fb_size = obj.get("fallback_footprint_cm") or size_overrides.get(_norm(oid)) or obj.get("footprint_cm")
             if fb_pos is not None and fb_size is not None:
@@ -263,6 +310,18 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 warnings.append(f"{oid}: 未匹配到检测/补标，也没有兜底数据，已放在中心占位（needs_review）")
 
         assert fp is not None
+        # 实例轮廓拟合（DRO 思路的轻量实现）：对鼠标/椭圆等形状，用 2D 轮廓模板
+        # 与掩膜做 IoU + 边缘距离搜索，修正局部遮挡造成的 yaw/包围尺寸偏差。
+        if silhouette_poly_world is not None and fp.source in ("mask", "manual_mask"):
+            try:
+                fit_res = refine_mask_footprint(fp, silhouette_poly_world, shape)
+            except Exception:
+                fit_res = None
+            if fit_res is not None:
+                silhouette_fit_info = fit_res.metrics
+                if silhouette_fit_info.get("applied"):
+                    fp = fit_res.footprint
+                    measured_from += "+silhouette_fit"
         # 尺寸覆盖
         for k in (_norm(oid), _norm(label)):
             if k in size_overrides:
@@ -388,6 +447,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
             "yaw_deg": float(fp.yaw_deg),
             "footprint_source": fp.source,
             "measured_from": measured_from,
+            "silhouette_fit": silhouette_fit_info,
             "mask_polygon_world": mask_polygon_world,
             "needs_review": bool(needs_review),
             "adjustments_cm": [0.0, 0.0],

@@ -4,11 +4,13 @@
   python -m tabletop_pipeline.annotate corners --scene main_desk --image top
   python -m tabletop_pipeline.annotate corners --scene main_desk --image view1
   python -m tabletop_pipeline.annotate box     --scene main_desk --id tissue_box
+  python -m tabletop_pipeline.annotate poly    --scene main_desk --id tissue_box
   python -m tabletop_pipeline.annotate quad    --scene main_desk --name laptop_screen --image view1
 
 非交互（直接写像素坐标，便于远程/脚本/复核）：
   python -m tabletop_pipeline.annotate set-corners --scene main_desk --image top --points "x,y;x,y;x,y;x,y"
   python -m tabletop_pipeline.annotate add-box --scene main_desk --id tissue_box --bbox "x1,y1,x2,y2" --yaw 12
+  python -m tabletop_pipeline.annotate add-poly --scene main_desk --id tissue_box --points "x,y;x,y;..." --yaw 12
   python -m tabletop_pipeline.annotate set-quad --scene main_desk --name laptop_screen --src view1.jpg --points "x,y;x,y;x,y;x,y"
   python -m tabletop_pipeline.annotate yaw --scene main_desk --id book1 --deg 12
   python -m tabletop_pipeline.annotate size --scene main_desk --id book1 --cm 21.0,14.8
@@ -38,6 +40,7 @@ def load_annotations(root: str | Path, scene: str) -> dict[str, Any]:
     data.setdefault("top_corners", None)
     data.setdefault("view1_corners", None)
     data.setdefault("manual_boxes", [])
+    data.setdefault("manual_polygons", [])
     data.setdefault("object_yaw_deg", {})
     data.setdefault("object_size_cm", {})
     data.setdefault("object_position_cm", {})
@@ -112,7 +115,8 @@ def pick_points_interactive(img_bgr: np.ndarray, n_points: int, title: str, hint
             _draw_marker(canvas, (p[0] * scale, p[1] * scale), i, color)
         if len(points) >= 2:
             pts = np.array([[p[0] * scale, p[1] * scale] for p in points], dtype=np.int32)
-            cv2.polylines(canvas, [pts], len(points) >= n_points and not allow_more, color, 2)
+            closed = len(points) >= (n_points if not allow_more else 3)
+            cv2.polylines(canvas, [pts], closed, color, 2)
         cv2.imshow(win, canvas)
         key = cv2.waitKey(25) & 0xFF
         if key == 27:  # Esc
@@ -196,6 +200,18 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--bbox", required=True, help='"x1,y1,x2,y2"')
     sp.add_argument("--yaw", type=float, default=None)
 
+    sp = sub.add_parser("poly", parents=[common], help="交互补标一个物体的轮廓多边形")
+    sp.add_argument("--id", required=True, help="与 objects_spec.json 中 id 对应")
+    sp.add_argument("--label", default=None)
+    sp.add_argument("--image", default="top")
+    sp.add_argument("--yaw", type=float, default=None)
+
+    sp = sub.add_parser("add-poly", parents=[common], help="非交互写入一个物体的轮廓多边形")
+    sp.add_argument("--id", required=True)
+    sp.add_argument("--label", default=None)
+    sp.add_argument("--points", required=True, help='像素坐标 "x1,y1;x2,y2;..."（至少 3 点）')
+    sp.add_argument("--yaw", type=float, default=None)
+
     sp = sub.add_parser("quad", parents=[common], help="交互从斜视图裁出纹理四边形（如笔记本屏幕）")
     sp.add_argument("--name", required=True, help="纹理名，如 laptop_screen")
     sp.add_argument("--image", default="view1", help="默认 view1；也可是 view2 等")
@@ -269,6 +285,39 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已写入 manual_box[{args.id}] = {bbox} -> {p}")
         return 0
 
+    if args.cmd in ("poly", "add-poly"):
+        if args.cmd == "poly":
+            img_path = _resolve_image(root, scene, args.image)
+            img = cv2.imdecode(np.fromfile(str(img_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            pts = pick_points_interactive(img, 24, f"补标轮廓 {args.id}",
+                                          "沿物体轮廓依次点击（至少 3 点，自动闭合）",
+                                          color=(255, 0, 255), allow_more=True)
+            if pts is None:
+                print("已取消，未修改。")
+                return 1
+        else:
+            pts_list = _parse_points(args.points)
+            if len(pts_list) < 3:
+                raise ValueError("--points 至少需要 3 个点")
+            pts = np.asarray(pts_list, dtype=np.float64)
+        if len(pts) < 3:
+            print("轮廓点不足 3 个，未修改。")
+            return 1
+        ann["manual_polygons"] = [p for p in ann.get("manual_polygons", [])
+                                  if p.get("id") != args.id]
+        item: dict[str, Any] = {
+            "id": args.id,
+            "label": args.label or args.id,
+            "points": [[round(float(x), 2), round(float(y), 2)] for x, y in pts],
+            "source": "manual",
+        }
+        if args.yaw is not None:
+            item["yaw_deg"] = float(args.yaw)
+        ann["manual_polygons"].append(item)
+        p = save_annotations(root, scene, ann)
+        print(f"已写入 manual_polygon[{args.id}]（{len(pts)} 点） -> {p}")
+        return 0
+
     if args.cmd in ("quad", "set-quad"):
         if args.cmd == "quad":
             img_path = _resolve_image(root, scene, args.image)
@@ -322,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             "top_corners": ann.get("top_corners"),
             "view1_corners": ann.get("view1_corners"),
             "manual_boxes": ann.get("manual_boxes"),
+            "manual_polygons": ann.get("manual_polygons"),
             "object_yaw_deg": ann.get("object_yaw_deg"),
             "object_size_cm": ann.get("object_size_cm"),
             "texture_quads": {k: {"src": v.get("src"), "quad": v.get("quad")}

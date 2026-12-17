@@ -250,6 +250,84 @@ class TestLayout(unittest.TestCase):
         self.assertLessEqual(x1, 60.4)
         self.assertEqual(layout["collisions_remaining"], [])
 
+    def test_manual_polygon_priority_and_silhouette_fit(self):
+        """人工轮廓优先于人工框，并触发鼠标轮廓拟合与贴图 mask 透传。"""
+        from tabletop_pipeline.layout import solve_layout
+        from tabletop_pipeline.silhouette_fit import superellipse_polygon
+        from tabletop_pipeline.geometry import local_to_world_xz
+
+        H = self._identity_corners_H()
+        spec = self._base_spec([
+            {"id": "mouse", "label": "mouse", "shape": "mouse"},
+            {"id": "book", "label": "book", "shape": "book", "thickness_cm": 2.0},
+        ])
+        W, D, s = 120.0, 60.0, 8.0
+
+        def w2p(xz):
+            return np.column_stack([(xz[:, 0] + W / 2) * s, (xz[:, 1] + D / 2) * s])
+
+        # 鼠标：真实 yaw=30°，长 11、宽 6.2 的超椭圆轮廓
+        loc = superellipse_polygon(11.0, 6.2, exponent=2.6, n=72)
+        mouse_w = np.array([local_to_world_xz(10.0, -5.0, 30.0, x, z) for x, z in loc])
+        mouse_poly = w2p(mouse_w)
+        # 书：矩形轮廓
+        book_w = footprint_corners_world(35.0, 15.0, 21.0, 14.8, -15.0)
+        book_poly = w2p(book_w)
+        ann = {
+            "manual_boxes": [
+                # 同 id 的旧人工框应被人工轮廓覆盖
+                {"id": "mouse", "label": "mouse", "bbox": self._world_bbox_px(0.0, 0.0, 20.0, 20.0, 0.0),
+                 "yaw_deg": 0.0},
+            ],
+            "manual_polygons": [
+                {"id": "mouse", "label": "mouse", "points": mouse_poly.tolist(), "source": "manual"},
+                {"id": "book", "label": "book", "points": book_poly.tolist(), "source": "manual"},
+            ],
+        }
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".", max_iters=5)
+        objs = {o["id"]: o for o in layout["objects"]}
+        mouse, book = objs["mouse"], objs["book"]
+        self.assertEqual(mouse["footprint_source"], "manual_mask")
+        self.assertTrue(mouse["measured_from"].startswith("manual_polygon"))
+        self.assertIsNotNone(mouse["mask_polygon_world"])
+        self.assertIsNotNone(mouse["silhouette_fit"])
+        self.assertGreaterEqual(mouse["silhouette_fit"]["iou_after"],
+                                mouse["silhouette_fit"]["iou_before"])
+        self.assertAlmostEqual(mouse["center_xz_cm"][0], 10.0, delta=0.6)
+        self.assertAlmostEqual(mouse["center_xz_cm"][1], -5.0, delta=0.6)
+        self.assertAlmostEqual(mouse["width_cm"], 11.0, delta=0.6)
+        self.assertLess(abs(math.radians(mouse["yaw_deg"] - 30.0)), math.radians(4.0))
+        self.assertEqual(book["footprint_source"], "manual_mask")
+        self.assertEqual(book["measured_from"], "manual_polygon")
+        self.assertAlmostEqual(book["width_cm"], 21.0, delta=0.05)
+        self.assertAlmostEqual(book["depth_cm"], 14.8, delta=0.05)
+        self.assertAlmostEqual(book["yaw_deg"], -15.0, delta=0.05)
+
+    def test_silhouette_fit_occluded_mouse(self):
+        """掩膜有局部缺口时，轮廓模板 IoU 拟合应改善鼠标朝向估计（参考 DRO 思路）。"""
+        from tabletop_pipeline.geometry import local_to_world_xz, OrientedFootprint
+        from tabletop_pipeline.homography import oriented_rect_from_world_points
+        from tabletop_pipeline.silhouette_fit import refine_mask_footprint, superellipse_polygon
+
+        true_yaw, w, d, cx, cz = 32.0, 11.0, 6.2, 10.0, -5.0
+        loc = superellipse_polygon(w, d, exponent=2.6, n=72)
+        keep = []
+        for x, z in loc:
+            ang = math.degrees(math.atan2(z, x)) % 360.0
+            if 150.0 <= ang <= 225.0:  # 模拟局部遮挡/缺口
+                continue
+            keep.append((x, z))
+        poly_w = np.array([local_to_world_xz(cx, cz, true_yaw, x, z) for x, z in keep])
+        rcx, rcz, rw, rd, ryaw = oriented_rect_from_world_points(poly_w)
+        fp = OrientedFootprint(rcx, rcz, rw, rd, ryaw, source="mask")
+        res = refine_mask_footprint(fp, poly_w, "mouse")
+        self.assertIsNotNone(res)
+        m = res.metrics
+        self.assertTrue(m["applied"])
+        self.assertGreater(m["iou_after"], m["iou_before"] + 0.004)
+        self.assertLess(abs(m["yaw_after"] - true_yaw), abs(m["yaw_before"] - true_yaw))
+        self.assertLessEqual(abs(m["yaw_after"] - true_yaw), 2.5)
+
     def test_collision_push_and_boundary_clamp(self):
         from tabletop_pipeline.layout import solve_layout
 
@@ -495,6 +573,20 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertEqual(infer_shape("mouse"), "mouse")
         self.assertEqual(infer_shape("vase"), "vase")
         self.assertEqual(infer_shape("water bottle"), "vase")
+
+        # 显示器：俯视足迹表示底座时，屏幕宽度应按高度+画幅比例推导（16:9 -> 约 50cm）
+        mon = build_object("monitor", {"width": 22.0, "depth": 21.0, "height": 34.0,
+                                       "screen_aspect": 16.0 / 9.0})
+        vm = np.array(mon["mesh"].verts, dtype=np.float64)
+        self.assertGreater(float(vm[:, 0].max() - vm[:, 0].min()), 45.0)
+        self.assertAlmostEqual(float(vm[:, 1].max()), 34.0, delta=0.05)
+        # 底座/支架仍留在俯视足迹深度范围内（不因屏幕变宽而撑大碰撞足迹）
+        self.assertLess(float(vm[:, 2].max() - vm[:, 2].min()), 21.5)
+        # 显式 screen_width_cm 覆盖优先
+        mon2 = build_object("monitor", {"width": 22.0, "depth": 21.0, "height": 34.0,
+                                        "screen_width_cm": 60.0})
+        vm2 = np.array(mon2["mesh"].verts, dtype=np.float64)
+        self.assertAlmostEqual(float(vm2[:, 0].max() - vm2[:, 0].min()), 60.0, delta=0.3)
 
 
 if __name__ == "__main__":

@@ -1298,11 +1298,6 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         stand_rect = atlas.place(make_gradient_side(shell_rgb), (1280, 0, 1536, 512))
         mesh = ProcMesh()
         base_h = min(1.5, max(0.7, 0.06 * h))
-        base_w = w * 0.56
-        base_d = d * 0.72
-        add_beveled_box(mesh, -base_w / 2, base_w / 2, 0.0, base_h, -base_d / 2, base_d / 2,
-                        bevel=min(0.22, 0.35 * base_h), uv_top=stand_rect, uv_side=stand_rect,
-                        uv_bottom=stand_rect, uv_chamfer=stand_rect)
         tilt_deg = float(style.get("screen_tilt_deg", dims.get("screen_tilt_deg", 6.0)))
         tilt = math.radians(tilt_deg)
         up = np.array([0.0, math.cos(tilt), -math.sin(tilt)])
@@ -1310,7 +1305,22 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         z_p = -d * 0.10
         panel_bottom = base_h + max(1.2, 0.12 * h)
         panel_h = max(1.0, (h - panel_bottom) / max(math.cos(tilt), 0.2))
-        sw = w * 0.96
+        # 俯视足迹通常只覆盖显示器底座（屏幕近乎竖直，顶视投影很窄）；
+        # 屏幕宽度应优先由 screen_width_cm 指定，否则按高度与画幅比例（默认 16:9）推导。
+        # 参考 TabletopGen 的尺寸轴/尺度一致性思路：支撑足迹与视觉尺寸分开建模。
+        aspect = float(dims.get("screen_aspect", style.get("screen_aspect", 16.0 / 9.0)))
+        if dims.get("screen_width_cm") is not None:
+            sw = float(dims["screen_width_cm"])
+        elif style.get("screen_width_cm") is not None:
+            sw = float(style["screen_width_cm"])
+        else:
+            sw = max(0.55 * panel_h, min(2.8 * panel_h, panel_h * aspect))
+        # 底座尺寸由足迹决定，但不允许超过屏幕宽度的合理比例（兼容把屏幕框当作足迹的标注）
+        base_w = max(2.0, min(w * 0.90, 0.56 * sw))
+        base_d = max(2.0, min(d * 0.88, 0.46 * sw))
+        add_beveled_box(mesh, -base_w / 2, base_w / 2, 0.0, base_h, -base_d / 2, base_d / 2,
+                        bevel=min(0.22, 0.35 * base_h), uv_top=stand_rect, uv_side=stand_rect,
+                        uv_bottom=stand_rect, uv_chamfer=stand_rect)
         panel_thick = 0.9
         LB = np.array([-sw / 2, panel_bottom, z_p])
         RB = np.array([sw / 2, panel_bottom, z_p])
@@ -1340,8 +1350,8 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         for i, j in ((0, 1), (1, 2), (2, 3), (3, 0)):
             mesh.add_quad_outward([front[i], front[j], back[j], back[i]], bezel_uv, center_panel)
         # 支架立柱：位于屏幕背面中央，连接底座与屏幕中上部
-        neck_w = max(1.6, min(6.0, 0.12 * w))
-        neck_d = max(1.2, min(3.2, 0.14 * d))
+        neck_w = max(1.6, min(6.0, 0.14 * sw))
+        neck_d = max(1.2, min(3.2, 0.16 * base_d))
         neck_z = z_p - panel_thick - 0.55 * neck_d
         neck_top = panel_bottom + 0.38 * panel_h * math.cos(tilt)
         add_beveled_box(mesh, -neck_w / 2, neck_w / 2, base_h * 0.80, neck_top,

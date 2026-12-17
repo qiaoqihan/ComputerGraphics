@@ -240,7 +240,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             {k: o.get(k) for k in (
                 "id", "label", "shape", "is_external", "center_xz_cm", "base_y_cm", "height_cm",
                 "width_cm", "depth_cm", "collision_width_cm", "collision_depth_cm", "yaw_deg",
-                "footprint_source", "measured_from",
+                "footprint_source", "measured_from", "silhouette_fit",
                 "needs_review", "adjustments_cm", "on_top_of")}
             for o in layout["objects"]
         ],
