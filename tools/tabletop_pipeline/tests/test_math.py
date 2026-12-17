@@ -931,7 +931,7 @@ class TestAssetAndValidate(unittest.TestCase):
             self.assertGreater(float(img[24, 32, 2]), float(img[24, 32, 0]))
 
     def test_preview_shadow_map_pcf(self):
-        """正交 Shadow Map + 3×3 PCF：遮挡物下方受影、远处受光，且带深度偏移。"""
+        """正交 Shadow Map + PCSS：遮挡物下方受影、远处受光，且带深度偏移。"""
         from tabletop_pipeline.preview import _build_shadow_map, _shadow_visibility
 
         ldir = np.array([0.30, 1.0, 0.55], dtype=np.float64)
@@ -948,6 +948,7 @@ class TestAssetAndValidate(unittest.TestCase):
         ctx = _build_shadow_map([rec, occ], ldir, size=256)
         self.assertIsNotNone(ctx)
         self.assertGreater(float(ctx["bias"]), 0.0)
+        self.assertGreater(float(ctx["light_angle"]), 0.0)
         # 遮挡板中心沿光线投到 y=0 的投影点
         p_shadow = np.array([-ldir[0] / ldir[1], 0.0, -ldir[2] / ldir[1]])
         p_lit = np.array([3.5, 0.0, 3.5])
@@ -956,6 +957,56 @@ class TestAssetAndValidate(unittest.TestCase):
         self.assertGreater(float(vis[1]), 0.9)
         # 空几何返回 None
         self.assertIsNone(_build_shadow_map([], ldir))
+
+    def test_preview_pcss_contact_hardening(self):
+        """PCSS 接触硬化：遮挡板离桌面越远，阴影边缘过渡越宽（更软）。"""
+        from tabletop_pipeline.preview import _build_shadow_map, _shadow_visibility
+
+        ldir = np.array([0.30, 1.0, 0.55], dtype=np.float64)
+        ldir /= np.linalg.norm(ldir)
+        rec = np.array([
+            [[-6, 0, -6], [6, 0, -6], [6, 0, 6]],
+            [[-6, 0, -6], [6, 0, 6], [-6, 0, 6]],
+        ], dtype=np.float64)
+        half = 1.2
+
+        def edge_softness(h: float) -> float:
+            occ = np.array([
+                [[-half, h, -half], [half, h, -half], [half, h, half]],
+                [[-half, h, -half], [half, h, half], [-half, h, half]],
+            ], dtype=np.float64)
+            ctx = _build_shadow_map([rec, occ], ldir, size=512)
+            cx = -h * ldir[0] / ldir[1]
+            cz = -h * ldir[2] / ldir[1]
+            xs = cx + half + np.linspace(-0.35, 0.35, 71)
+            pts = np.stack([xs, np.zeros_like(xs), np.full_like(xs, cz)], axis=1)
+            vis = _shadow_visibility(pts, ctx)
+            return float(np.mean((vis > 0.05) & (vis < 0.95)))
+
+        soft_near = edge_softness(0.25)
+        soft_far = edge_softness(2.0)
+        self.assertGreater(soft_far, soft_near + 0.05)
+        self.assertGreater(soft_far, 0.08)
+
+    def test_preview_ssao_hemisphere_occlusion(self):
+        """SSAO 半球遮蔽：平坦表面无自遮挡，前景遮挡面显著提高遮蔽率。"""
+        from tabletop_pipeline.preview import _compute_ssao_occupancy
+
+        H = W = 32
+        g_cam = np.zeros((H, W, 3), dtype=np.float32)
+        g_cam[..., 2] = -5.0  # 相机朝 -Z，表面在 5 单位远处
+        g_nrm = np.zeros((H, W, 3), dtype=np.float32)
+        g_nrm[..., 2] = 1.0  # 朝向相机
+        valid = np.ones((H, W), dtype=bool)
+        zbuf_flat = np.full((H, W), -5.0, dtype=np.float32)
+        occ_flat = _compute_ssao_occupancy(g_cam, g_nrm, zbuf_flat, valid,
+                                           80.0, 80.0, W, H, radius=0.30)
+        zbuf_front = np.full((H, W), -4.5, dtype=np.float32)
+        occ_front = _compute_ssao_occupancy(g_cam, g_nrm, zbuf_front, valid,
+                                            80.0, 80.0, W, H, radius=0.30)
+        self.assertLess(float(occ_flat.mean()), 0.08)
+        self.assertGreater(float(occ_front.mean()), 0.5)
+        self.assertTrue(np.all((occ_front >= 0.0) & (occ_front <= 1.0)))
 
 
 if __name__ == "__main__":

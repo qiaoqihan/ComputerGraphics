@@ -9,9 +9,11 @@
 - 共享顶点法线插值的平滑着色（硬边重复顶点仍保持锐利棱线）；
 - 透视校正的双线性纹理采样；
 - 读取 MTL 的 Ks/Ns 做 Blinn-Phong 高光（主光 + 辅光 + 环境项）；
-- 主光 Shadow Mapping 阴影贴图：先以正交光源相机渲染深度图（z-buffer），
-  主渲染时对片元做 3×3 Percentage-Closer Filtering（PCF）软阴影比较，并加
-  深度偏移 bias 抑制自阴影粉刺，让物体在桌面/桌腿等表面投下真实接触阴影。
+- 主光 Shadow Mapping 阴影贴图：正交光源相机 z-buffer 深度图 + PCSS
+  （Percentage-Closer Soft Shadows）：遮挡物搜索 -> 相似三角形估计半影宽度 ->
+  16 点 Vogel 圆盘旋转 PCF，实现近处接触硬、远处渐软的接触硬化软阴影；
+- 相机空间 G-buffer 半球 SSAO（Screen-Space Ambient Occlusion）：在法线半球内
+  12 点余弦加权采样并与深度图比较，做小半径高斯模糊后给接触面和夹缝加深环境光遮蔽。
 """
 from __future__ import annotations
 
@@ -105,6 +107,18 @@ def _vertex_normals(Vw: np.ndarray, F: np.ndarray) -> np.ndarray:
     return N / np.where(ln < 1e-12, 1.0, ln)
 
 
+def _disk_samples(n: int) -> np.ndarray:
+    """返回单位圆盘内 n 个低差异 Vogel 螺旋采样点（用于 PCSS 遮挡搜索与 PCF 圆盘滤波）。"""
+    i = np.arange(n, dtype=np.float64) + 0.5
+    r = np.sqrt(i / max(n, 1))
+    theta = i * 2.399963229728653  # 黄金角
+    return np.stack([r * np.cos(theta), r * np.sin(theta)], axis=1)
+
+
+_DISK_BLOCKER = _disk_samples(12)
+_DISK_PCF = _disk_samples(16)
+
+
 def _build_shadow_map(world_tris: list[np.ndarray], light_dir: np.ndarray,
                       size: int = 1024) -> dict[str, Any] | None:
     """从平行主光方向构建正交 Shadow Map（参考 GAMES202 实时阴影 ShadowMap + bias 流程）。
@@ -173,6 +187,11 @@ def _build_shadow_map(world_tris: list[np.ndarray], light_dir: np.ndarray,
     # 深度偏移 bias：约 2.5 个阴影图纹素对应的世界深度，抑制自阴影 acne，
     # 同时避免偏移过大导致阴影与物体底部脱离（peter-panning）
     bias = float(np.clip(2.5 * max(maxx - minx, maxy - miny) / max(S - 1, 1), 0.012, 0.06))
+    # PCSS 参数：light_angle 为方向主光的等效角直径（tan 值，约 6.9° 的面光源），
+    # 配合接收点-遮挡物沿光线的深度差，按相似三角形估计半影宽度实现接触硬化
+    light_angle = 0.12
+    px_per_world = 0.5 * (S / max(maxx - minx, 1e-9) + S / max(maxy - miny, 1e-9))
+    blocker_radius_px = float(np.clip(0.22 * px_per_world, 2.0, 40.0))
     return {
         "smap": smap,
         "size": S,
@@ -181,12 +200,23 @@ def _build_shadow_map(world_tris: list[np.ndarray], light_dir: np.ndarray,
         "minx": minx, "maxx": maxx,
         "miny": miny, "maxy": maxy,
         "bias": bias,
+        "light_angle": light_angle,
+        "px_per_world": float(px_per_world),
+        "blocker_radius_px": blocker_radius_px,
     }
 
 
 def _shadow_visibility(wpos: np.ndarray, ctx: dict[str, Any] | None,
                        bias_scale: float | np.ndarray = 1.0) -> np.ndarray:
-    """对一组世界坐标点计算主光可见度（0=全阴影，1=全受光），3×3 PCF 软阴影。"""
+    """对一组世界坐标点计算主光可见度（0=全阴影，1=全受光），PCSS 软阴影。
+
+    PCSS 三步（参考 NVIDIA PCSS 白皮书与 GAMES202 实时阴影作业）：
+    1) Blocker search：在圆盘搜索窗内统计比接收点更靠近光源的遮挡物平均深度；
+    2) Penumbra estimation：按平行平面相似三角形估计半影宽度
+       w = (d_receiver - d_blocker) * light_angle，离遮挡物越近越硬、越远越软；
+    3) PCF filtering：以半影半宽为圆盘滤波半径做 16 点 Vogel 螺旋采样比较。
+    之前使用的固定 3×3 PCF 可视为 light_angle=0 的退化特例。
+    """
     P = np.asarray(wpos, dtype=np.float64).reshape(-1, 3)
     if ctx is None or len(P) == 0:
         return np.ones(len(P), dtype=np.float64)
@@ -196,22 +226,145 @@ def _shadow_visibility(wpos: np.ndarray, ctx: dict[str, Any] | None,
     v = (Lc[:, 1] - ctx["miny"]) / max(ctx["maxy"] - ctx["miny"], 1e-9) * S
     d = -Lc[:, 2]
     inside = (u >= 0.0) & (u < S) & (v >= 0.0) & (v < S) & np.isfinite(d)
-    ix0 = np.floor(u).astype(np.int64)
-    iy0 = np.floor(v).astype(np.int64)
+    if not inside.any():
+        return np.ones(len(P), dtype=np.float64)
     bs = np.asarray(bias_scale, dtype=np.float64)
     if bs.ndim == 0:
         bs = np.full(len(P), float(bs), dtype=np.float64)
     bias = ctx["bias"] * bs
-    lit = np.zeros(len(P), dtype=np.float64)
+    z_test = d - bias  # 比较阈值：阴影图中 sz < z_test 视为遮挡物，否则受光
+    uu = u[inside]
+    vv = v[inside]
+    zt = z_test[inside]
+    d_in = d[inside]
+    ix0 = np.clip(np.floor(uu).astype(np.int64), 0, S - 1)
+    iy0 = np.clip(np.floor(vv).astype(np.int64), 0, S - 1)
     smap = ctx["smap"]
-    for oy in (-1, 0, 1):
-        yy = np.clip(iy0 + oy, 0, S - 1)
-        for ox in (-1, 0, 1):
-            xx = np.clip(ix0 + ox, 0, S - 1)
-            lit += (d <= smap[yy, xx] + bias).astype(np.float64)
-    vis = lit / 9.0
-    vis[~inside] = 1.0
+    light_angle = float(ctx.get("light_angle", 0.0))
+    px_per_world = float(ctx.get("px_per_world", 1.0))
+    search_px = float(ctx.get("blocker_radius_px", 3.0))
+
+    # ---- 步骤 1：Blocker search ----
+    # 先采样中心 texel，再在圆盘搜索窗内采 12 个低差异点；只累计比接收点更靠近光源的深度
+    sz0 = smap[iy0, ix0]
+    is_b = sz0 < zt
+    blocker_sum = np.where(is_b, sz0, 0.0)
+    blocker_count = is_b.astype(np.float64)
+    for ox, oy in _DISK_BLOCKER:
+        xx = np.clip(np.floor(uu + ox * search_px).astype(np.int64), 0, S - 1)
+        yy = np.clip(np.floor(vv + oy * search_px).astype(np.int64), 0, S - 1)
+        sz = smap[yy, xx]
+        is_b = sz < zt
+        blocker_sum += np.where(is_b, sz, 0.0)
+        blocker_count += is_b.astype(np.float64)
+    has_blocker = blocker_count > 0.0
+    vis_in = np.ones(len(d_in), dtype=np.float64)
+
+    # ---- 步骤 2：Penumbra estimation ----
+    avg_blocker = np.where(has_blocker, blocker_sum / np.maximum(blocker_count, 1.0), 0.0)
+    penumbra_width = np.maximum(d_in - avg_blocker, 0.0) * light_angle
+    radius_px = 0.5 * penumbra_width * px_per_world
+    radius_px = np.clip(radius_px, 0.5, 32.0)
+
+    # ---- 步骤 3：PCF filtering（16 点旋转圆盘，半径随半影宽度变化） ----
+    # 每片元按影子图纹素坐标做确定性哈希旋转采样核，打散规则采样图案的条带
+    hsh = np.sin(ix0 * 12.9898 + iy0 * 78.233) * 43758.5453
+    ang = (hsh - np.floor(hsh)) * (2.0 * math.pi)
+    ca, sa = np.cos(ang), np.sin(ang)
+    lit = np.zeros(len(d_in), dtype=np.float64)
+    for ox, oy in _DISK_PCF:
+        rx = ox * ca - oy * sa
+        ry = ox * sa + oy * ca
+        xx = np.clip(np.floor(uu + rx * radius_px).astype(np.int64), 0, S - 1)
+        yy = np.clip(np.floor(vv + ry * radius_px).astype(np.int64), 0, S - 1)
+        lit += (zt <= smap[yy, xx]).astype(np.float64)
+    vis_pcf = lit / len(_DISK_PCF)
+    vis_in[has_blocker] = vis_pcf[has_blocker]
+
+    vis = np.ones(len(P), dtype=np.float64)
+    vis[inside] = vis_in
     return vis
+
+
+def _hemisphere_samples(n: int = 12) -> tuple[np.ndarray, np.ndarray]:
+    """余弦加权单位半球采样方向（局部 z 为法线）及沿射线随机距离比例。"""
+    i = np.arange(n, dtype=np.float64) + 0.5
+    u = i / max(n, 1)
+    r = np.sqrt(u)
+    phi = i * 2.399963229728653
+    dirs = np.stack([r * np.cos(phi), r * np.sin(phi),
+                     np.sqrt(np.maximum(0.0, 1.0 - u))], axis=1)
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    ts = 0.20 + 0.80 * ((i * 0.618033988749895) % 1.0)
+    return dirs, ts
+
+
+_SSAO_DIRS, _SSAO_TS = _hemisphere_samples(12)
+
+
+def _compute_ssao_occupancy(g_cam: np.ndarray, g_nrm: np.ndarray, zbuf: np.ndarray,
+                            valid: np.ndarray, fx: float, fy: float,
+                            wr: int, hr: int, radius: float = 0.30) -> np.ndarray:
+    """基于相机空间 G-buffer 的半球 SSAO 遮蔽率（0=无遮挡，1=完全遮挡）。
+
+    参考 Cornell CS5625 PA8 / Crytek SSAO：在表面法线半球内按余弦分布撒 12 个
+    采样点，投影回屏幕深度图，判断采样点是否被前景几何遮挡；采样核按像素位置
+    做确定性哈希旋转以打散条带噪声，最终由调用方做小半径高斯模糊并乘到环境项。
+    """
+    H, W = valid.shape
+    occ = np.zeros((H, W), dtype=np.float32)
+    if not valid.any():
+        return occ
+    P = g_cam.astype(np.float64)
+    N = g_nrm.astype(np.float64)
+    nn = np.linalg.norm(N, axis=2, keepdims=True)
+    N = N / np.where(nn < 1e-8, 1.0, nn)
+    up = np.zeros_like(N)
+    up[..., 1] = 1.0
+    T = np.cross(N, up)
+    tlen = np.linalg.norm(T, axis=2, keepdims=True)
+    bad = tlen < 1e-4
+    alt = np.zeros_like(N)
+    alt[..., 0] = 1.0
+    T = np.where(bad, np.cross(N, alt), T)
+    tlen = np.linalg.norm(T, axis=2, keepdims=True)
+    T = T / np.where(tlen < 1e-8, 1.0, tlen)
+    B = np.cross(N, T)
+    yy, xx = np.mgrid[0:H, 0:W]
+    hsh = np.sin(xx * 12.9898 + yy * 78.233) * 43758.5453
+    ang = (hsh - np.floor(hsh)) * (2.0 * math.pi)
+    ca, sa = np.cos(ang), np.sin(ang)
+    occ_count = np.zeros((H, W), dtype=np.float32)
+    bias = 0.025
+    for k in range(len(_SSAO_DIRS)):
+        dx0, dy0, dz0 = _SSAO_DIRS[k]
+        tk = float(_SSAO_TS[k]) * radius
+        dxr = dx0 * ca - dy0 * sa
+        dyr = dx0 * sa + dy0 * ca
+        ox = tk * (dxr * T[..., 0] + dyr * B[..., 0] + dz0 * N[..., 0])
+        oy = tk * (dxr * T[..., 1] + dyr * B[..., 1] + dz0 * N[..., 1])
+        oz = tk * (dxr * T[..., 2] + dyr * B[..., 2] + dz0 * N[..., 2])
+        px_c = P[..., 0] + ox
+        py_c = P[..., 1] + oy
+        pz_c = P[..., 2] + oz
+        dep_i = -pz_c
+        ok = valid & (dep_i > 1e-3)
+        safe_d = np.where(ok, dep_i, 1.0)
+        sx = fx * px_c / safe_d + wr * 0.5
+        sy = -fy * py_c / safe_d + hr * 0.5
+        ix = np.floor(sx).astype(np.int64)
+        iy = np.floor(sy).astype(np.int64)
+        inb = ok & (ix >= 0) & (ix < wr) & (iy >= 0) & (iy < hr)
+        ixc = np.clip(ix, 0, wr - 1)
+        iyc = np.clip(iy, 0, hr - 1)
+        zraw = zbuf[iyc, ixc]
+        zvalid = np.isfinite(zraw) & (zraw < -1e-4)
+        zs = -zraw  # 深度缓冲存相机空间 z（负值），转成到相机的正深度再比较
+        occl = inb & zvalid & (zs < dep_i - bias) & (dep_i - zs < radius * 1.8)
+        occ_count += occl.astype(np.float32)
+    occ = occ_count / float(len(_SSAO_DIRS))
+    occ[~valid] = 0.0
+    return occ
 
 
 def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
@@ -222,7 +375,8 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
     参考常见实时预览器的 SSAA（超采样抗锯齿）做法：先按 `supersample` 倍分辨率
     光栅化（2×2 超采样覆盖物体的锯齿边界），完成后用 INTER_AREA 盒式下采样；
     同时使用顶点法线插值的平滑着色与双线性纹理采样，避免曲面物体出现折面硬边；
-    并用平行主光的 Shadow Map + 3×3 PCF 生成物体间/桌面接触软阴影。
+    并用平行主光 Shadow Map + PCSS 生成接触硬化的面积光软阴影，最后用相机空间
+    G-buffer 计算半球 SSAO 环境光遮蔽，让物体底部/夹缝接触感更真实。
     """
     sd = Path(scene_dir)
     meta_path = sd / "metadata.json"
@@ -287,6 +441,8 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
 
     color_buf = np.full((Hr, Wr, 3), 242, dtype=np.uint8)
     zbuf = np.full((Hr, Wr), -np.inf, dtype=np.float64)
+    g_cam = np.zeros((Hr, Wr, 3), dtype=np.float32)
+    g_nrm = np.zeros((Hr, Wr, 3), dtype=np.float32)
 
     for obj in scene_objects:
         Vw = obj["Vw"]
@@ -396,10 +552,28 @@ def render_scene_preview(scene_dir: str | Path, out_path: str | Path,
                 colors = (base * diffuse[:, None].astype(np.float32) +
                           np.clip(spec, 0, 255).astype(np.float32))
             ys_idx, xs_idx = np.where(m2)
-            color_buf[y0 + ys_idx, x0 + xs_idx] = np.clip(colors, 0, 255).astype(np.uint8)
+            yy_dst = y0 + ys_idx
+            xx_dst = x0 + xs_idx
+            color_buf[yy_dst, xx_dst] = np.clip(colors, 0, 255).astype(np.uint8)
+            g_cam[yy_dst, xx_dst] = ((wpos - pos) @ Rwc).astype(np.float32)
+            g_nrm[yy_dst, xx_dst] = (nvec @ Rwc).astype(np.float32)
             sub_z[m2] = depth[m2]
 
     if ss > 1:
         color_buf = cv2.resize(color_buf, (W, H), interpolation=cv2.INTER_AREA)
+        g_cam_s = g_cam[ss // 2::ss, ss // 2::ss]
+        g_nrm_s = g_nrm[ss // 2::ss, ss // 2::ss]
+        zbuf_s = zbuf[ss // 2::ss, ss // 2::ss]
+    else:
+        g_cam_s = g_cam
+        g_nrm_s = g_nrm
+        zbuf_s = zbuf
+    valid_s = np.isfinite(zbuf_s) & (zbuf_s < -1e-4)
+    occ = _compute_ssao_occupancy(g_cam_s, g_nrm_s, zbuf, valid_s, fx, fy, Wr, Hr,
+                                  radius=0.30)
+    occ = cv2.GaussianBlur(occ, (5, 5), 0.0)
+    occ = np.where(valid_s, occ, 0.0)
+    shade = 1.0 - 0.50 * occ
+    color_buf = np.clip(color_buf.astype(np.float32) * shade[..., None], 0, 255).astype(np.uint8)
     imwrite_unicode(out_path, color_buf)
     return True
