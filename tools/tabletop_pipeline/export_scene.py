@@ -185,6 +185,7 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     )
     table_shape = tg["table_shape"]
     table_cm = [float(v) for v in tg["table_cm"]]
+    table_corner_radius = float(tg.get("table_corner_radius_cm") or 0.0)
     W, D, T = table_cm
     table_height = float(layout.get("table_height_cm", spec.get("table_height_cm", 75.0)))
 
@@ -222,12 +223,13 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     desk_style = {
         "leg_size_cm": spec.get("desk_leg_size_cm", 5.0),
         "table_shape": table_shape,
+        "table_corner_radius_cm": table_corner_radius,
         "leg_style": spec.get("desk_leg_style", "pedestal" if table_shape == "circle" else "legs"),
         "desk_segments": spec.get("desk_segments", 96),
     }
     desk = build_object("desk",
                         {"width": W, "depth": D, "thickness": T, "height": table_height,
-                         "table_shape": table_shape},
+                         "table_shape": table_shape, "corner_radius": table_corner_radius},
                         textures={"top": desk_tex}, style=desk_style,
                         label="desk")
     desk_name = "desk"
@@ -248,7 +250,8 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     build_objects.append({
         "id": "desk", "mesh_name": desk_name, "file": f"{desk_stem}.obj", "texture": desk_png,
         "source": "procedural", "shape": "desk", "faces": desk["mesh"].num_faces,
-        "size_cm": {"width": W, "depth": D, "thickness": T, "height": table_height},
+        "size_cm": {"width": W, "depth": D, "thickness": T, "height": table_height,
+                    "corner_radius": table_corner_radius},
         "center_cm": [0.0, 0.0, 0.0], "yaw_deg": 0.0,
     })
 

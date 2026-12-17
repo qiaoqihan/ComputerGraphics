@@ -626,6 +626,78 @@ def add_beveled_box(mesh: ProcMesh, x0: float, x1: float, y0: float, y1: float,
                 add_tri_outward(mesh, pts, tri_uvs, center)
 
 
+def add_rounded_rect_slab(mesh: ProcMesh, half_w: float, half_d: float, y0: float, y1: float,
+                          corner_radius: float,
+                          uv_top: tuple[float, float, float, float] | None = None,
+                          uv_side: tuple[float, float, float, float] | None = None,
+                          uv_bottom: tuple[float, float, float, float] | None = None,
+                          segments_per_corner: int = 10) -> None:
+    """圆角矩形桌板：平面 UV 顶面 + 圆角侧壁 + 底面（y1 为顶面，y0 为底面）。"""
+    hw, hd = float(half_w), float(half_d)
+    r = max(0.0, min(float(corner_radius), hw, hd))
+    rt = uv_top or (0.0, 0.0, 1.0, 1.0)
+    rs = uv_side or rt
+    rb = uv_bottom or rs
+    u0, v0, u1, v1 = rt
+
+    def _top_uv(x: float, z: float) -> tuple[float, float]:
+        return (u0 + (x + hw) / max(2.0 * hw, 1e-9) * (u1 - u0),
+                v0 + (z + hd) / max(2.0 * hd, 1e-9) * (v1 - v0))
+
+    seg = max(4, int(segments_per_corner))
+    outline: list[tuple[float, float]] = []
+    corners = [
+        (hw - r, -hd + r, -0.5 * math.pi),
+        (hw - r, hd - r, 0.0),
+        (-hw + r, hd - r, 0.5 * math.pi),
+        (-hw + r, -hd + r, math.pi),
+    ]
+    for cx, cz, a0 in corners:
+        for k in range(seg + 1):
+            a = a0 + (0.5 * math.pi) * k / float(seg)
+            outline.append((cx + r * math.cos(a), cz + r * math.sin(a)))
+    n = len(outline)
+    center = np.array([0.0, 0.5 * (y0 + y1), 0.0], dtype=np.float64)
+    # 顶面 / 底面扇形三角化（重复顶点以保持平面法线硬边）
+    ct = np.array([0.0, y1, 0.0], dtype=np.float64)
+    cb = np.array([0.0, y0, 0.0], dtype=np.float64)
+    for i in range(n):
+        j = (i + 1) % n
+        xi, zi = outline[i]
+        xj, zj = outline[j]
+        pts_t = [ct, np.array([xi, y1, zi]), np.array([xj, y1, zj])]
+        uvs_t = [_top_uv(0.0, 0.0), _top_uv(xi, zi), _top_uv(xj, zj)]
+        add_tri_outward(mesh, pts_t, uvs_t, center)
+        pts_b = [cb, np.array([xi, y0, zi]), np.array([xj, y0, zj])]
+        bu0, bv0, bu1, bv1 = rb
+        uvs_b = [((bu0 + bu1) * 0.5, (bv0 + bv1) * 0.5),
+                 (bu0, bv0), (bu1, bv0)]
+        add_tri_outward(mesh, pts_b, uvs_b, center)
+    # 侧壁：按周长分配 u，v 与顶/底对齐
+    su0, sv0, su1, sv1 = rs
+    perim = 0.0
+    seg_len = []
+    for i in range(n):
+        xi, zi = outline[i]
+        xj, zj = outline[(i + 1) % n]
+        L = math.hypot(xj - xi, zj - zi)
+        seg_len.append(L)
+        perim += L
+    perim = max(perim, 1e-9)
+    acc = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        xi, zi = outline[i]
+        xj, zj = outline[j]
+        ua = su0 + (su1 - su0) * (acc / perim)
+        acc += seg_len[i]
+        ub = su0 + (su1 - su0) * (acc / perim)
+        pts = [np.array([xi, y0, zi]), np.array([xj, y0, zj]),
+               np.array([xj, y1, zj]), np.array([xi, y1, zi])]
+        uvs = [(ua, sv1), (ub, sv1), (ub, sv0), (ua, sv0)]
+        mesh.add_quad_outward(pts, uvs, center)
+
+
 def add_hardcover_book(mesh: ProcMesh, width: float, depth: float, height: float,
                        uv_top: tuple[float, float, float, float],
                        uv_page: tuple[float, float, float, float],
@@ -1557,10 +1629,17 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         side_rect = atlas.solid(wood_rgb, (top_w, 0, top_w + 256, top_h))
         mesh = ProcMesh()
         hw, hd = W / 2.0, D / 2.0
-        # 桌面板：顶面 y=0，向下 T（带倒角边缘）
-        add_beveled_box(mesh, -hw, hw, -T, 0.0, -hd, hd, bevel=float(style.get("bevel_cm", 0.5)),
-                        uv_top=top_rect, uv_side=side_rect, uv_bottom=side_rect,
-                        uv_chamfer=side_rect)
+        # 桌面板：顶面 y=0，向下 T（圆角桌面用圆角板，直角桌面带倒角）
+        corner_r = float(dims.get("corner_radius", style.get("table_corner_radius_cm", 0.0)) or 0.0)
+        if corner_r > 0.05:
+            add_rounded_rect_slab(
+                mesh, hw, hd, -T, 0.0, corner_r,
+                uv_top=top_rect, uv_side=side_rect, uv_bottom=side_rect,
+                segments_per_corner=int(style.get("corner_segments", 10)))
+        else:
+            add_beveled_box(mesh, -hw, hw, -T, 0.0, -hd, hd, bevel=float(style.get("bevel_cm", 0.5)),
+                            uv_top=top_rect, uv_side=side_rect, uv_bottom=side_rect,
+                            uv_chamfer=side_rect)
         # 桌腿
         leg = float(style.get("leg_size_cm", min(6.0, max(3.0, 0.05 * min(W, D)))))
         inset = float(style.get("leg_inset_cm", min(8.0, 0.08 * min(W, D))))

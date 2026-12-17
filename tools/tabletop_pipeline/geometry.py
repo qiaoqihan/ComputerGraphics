@@ -138,6 +138,86 @@ def clamp_inside_table(cx: float, cz: float, width: float, depth: float, yaw_deg
     return cx + dx, cz + dz, dx, dz
 
 
+def rounded_rect_sdf(x: float, z: float, half_w: float, half_d: float, radius: float) -> float:
+    """点到圆角矩形（半宽 half_w、半深 half_d、圆角半径 radius）的有符号距离（外正内负）。"""
+    r = max(0.0, min(float(radius), float(half_w), float(half_d)))
+    qx = abs(float(x)) - (half_w - r)
+    qz = abs(float(z)) - (half_d - r)
+    outside = math.hypot(max(qx, 0.0), max(qz, 0.0))
+    inside = min(max(qx, qz), 0.0)
+    return outside + inside - r
+
+
+def _project_to_rounded_rect(x: float, z: float, half_w: float, half_d: float,
+                             radius: float) -> tuple[float, float]:
+    """把圆角矩形外一点投影到其边界（最近点，保持象限）。"""
+    r = max(0.0, min(float(radius), float(half_w), float(half_d)))
+    sx = 1.0 if x >= 0.0 else -1.0
+    sz = 1.0 if z >= 0.0 else -1.0
+    px, pz = abs(float(x)), abs(float(z))
+    ix, iz = max(0.0, half_w - r), max(0.0, half_d - r)
+    if px > ix and pz > iz:
+        # 角部圆弧：沿圆心到点的方向投影到半径 r 的圆
+        vx, vz = px - ix, pz - iz
+        n = math.hypot(vx, vz)
+        if n < 1e-12:
+            return sx * ix, sz * (iz + r)
+        return sx * (ix + r * vx / n), sz * (iz + r * vz / n)
+    if px > half_w:
+        return sx * half_w, sz * min(pz, iz)
+    if pz > half_d:
+        return sx * min(px, ix), sz * half_d
+    # 已落在矩形内（含圆角内部），无需移动
+    return float(x), float(z)
+
+
+def footprint_inside_rounded_table(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
+                                   table_w: float, table_d: float, corner_radius: float,
+                                   margin: float = 0.0) -> bool:
+    """有向矩形底面（4 角点）是否全部位于圆角矩形桌面内（考虑 margin）。"""
+    hx = float(table_w) / 2.0 - float(margin)
+    hz = float(table_d) / 2.0 - float(margin)
+    r_eff = max(0.0, float(corner_radius) - float(margin))
+    if hx <= 0.0 or hz <= 0.0:
+        return False
+    pts = footprint_corners_world(cx, cz, width, depth, yaw_deg)
+    return bool(np.all([rounded_rect_sdf(float(px), float(pz), hx, hz, r_eff) <= 1e-6
+                        for px, pz in pts]))
+
+
+def clamp_inside_rounded_table(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
+                               table_w: float, table_d: float, corner_radius: float,
+                               margin: float = 0.0) -> tuple[float, float, float, float]:
+    """把有向矩形底面夹入圆角矩形桌面（考虑 margin），返回 (cx, cz, dx, dz)。
+
+    圆角矩形是凸集，约束“每个底面角点在圆角矩形内”同样是凸集投影问题；对每个
+    越界角点沿最近点方向平移物体中心（POCS），迭代至全部角点满足约束。若物体
+    宽/深已超过可用桌面边界（任何位置都放不下），则跳过返回零调整。
+    """
+    hx = float(table_w) / 2.0 - float(margin)
+    hz = float(table_d) / 2.0 - float(margin)
+    r_eff = max(0.0, float(corner_radius) - float(margin))
+    if hx <= 0.0 or hz <= 0.0:
+        return cx, cz, 0.0, 0.0
+    pts_aabb = footprint_aabb(cx, cz, width, depth, yaw_deg)
+    if pts_aabb[2] - pts_aabb[0] > 2.0 * hx + 1e-6 or pts_aabb[3] - pts_aabb[1] > 2.0 * hz + 1e-6:
+        return cx, cz, 0.0, 0.0
+    offs = footprint_corners_world(0.0, 0.0, width, depth, yaw_deg)
+    x, z = float(cx), float(cz)
+    for _ in range(160):
+        moved = False
+        for ox, oz in offs:
+            qx, qz = x + float(ox), z + float(oz)
+            if rounded_rect_sdf(qx, qz, hx, hz, r_eff) > 1e-9:
+                tx, tz = _project_to_rounded_rect(qx, qz, hx, hz, r_eff)
+                x += tx - qx
+                z += tz - qz
+                moved = True
+        if not moved:
+            break
+    return x, z, x - cx, z - cz
+
+
 def footprint_inside_circle(cx: float, cz: float, width: float, depth: float, yaw_deg: float,
                             table_diameter: float, margin: float = 0.0) -> bool:
     """有向矩形底面（4 个角点）是否全部位于圆形桌面内（考虑 margin）。"""

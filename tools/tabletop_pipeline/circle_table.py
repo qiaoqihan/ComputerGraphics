@@ -76,10 +76,26 @@ def resolve_table_geometry(spec: dict[str, Any], annotations: dict[str, Any] | N
     else:
         table_cm = [t[0], t[1], t[2]]
         diameter = None
+    corner_radius = 0.0
+    if shape != "circle":
+        raw_radius = spec.get("table_corner_radius_cm", ann.get("table_corner_radius_cm", 0.0))
+        try:
+            corner_radius = float(raw_radius or 0.0)
+        except (TypeError, ValueError):
+            corner_radius = 0.0
+        max_radius = 0.42 * min(table_cm[0], table_cm[1])
+        if corner_radius < 0.0:
+            warnings.append(f"table_corner_radius_cm={corner_radius:.2f} 为负，按 0 处理")
+            corner_radius = 0.0
+        elif corner_radius > max_radius:
+            warnings.append(
+                f"table_corner_radius_cm={corner_radius:.2f} 超过桌面短边 42%（{max_radius:.2f} cm），已截断")
+            corner_radius = max_radius
     return {
         "table_shape": shape,
         "table_cm": table_cm,
         "table_diameter_cm": diameter,
+        "table_corner_radius_cm": float(corner_radius),
         "warnings": warnings,
     }
 
@@ -126,6 +142,101 @@ def _canonical_ellipse_from_cvfit(center: tuple[float, float], size: tuple[float
     }
     ellipse["points_px"] = ellipse_boundary_points(ellipse, 96).tolist()
     return ellipse
+
+
+def _ellipse_radial_errors(points: np.ndarray, ell: dict[str, Any]) -> np.ndarray:
+    """点到规范椭圆的近似像素距离（沿归一化径向缩放到边界，适合作为 RANSAC 内点残差）。"""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    cx, cy = [float(v) for v in ell["center_px"]]
+    a, b = [float(v) for v in ell["semi_axes_px"]]
+    phi = math.radians(float(ell.get("angle_deg", 0.0)))
+    c, s = math.cos(phi), math.sin(phi)
+    dx = pts[:, 0] - cx
+    dy = pts[:, 1] - cy
+    lx = c * dx + s * dy
+    ly = -s * dx + c * dy
+    rho = np.sqrt((lx / max(a, 1e-9)) ** 2 + (ly / max(b, 1e-9)) ** 2)
+    # 径向从中心到边界距离近似；到边界的距离 ≈ |rho-1| * 该方向半径
+    ray = np.sqrt(lx ** 2 + ly ** 2) / np.maximum(rho, 1e-9)
+    return np.abs(rho - 1.0) * ray
+
+
+def _fit_robust_ellipse(points: np.ndarray, rng_seed: int = 0) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """RANSAC 椭圆拟合：处理人工点击桌沿时的少量离群点。"""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    n = len(pts)
+    if n < 5:
+        return None
+
+    def _fit(sub: np.ndarray) -> dict[str, Any] | None:
+        try:
+            center, size, angle = cv2.fitEllipse(sub.astype(np.float32).reshape(-1, 1, 2))
+        except cv2.error:
+            return None
+        ell = _canonical_ellipse_from_cvfit(center, size, angle)
+        a, b = ell["semi_axes_px"]
+        cx, cy = ell["center_px"]
+        if not all(math.isfinite(v) for v in (a, b, cx, cy)):
+            return None
+        if a < 2.0 or b < 2.0 or a / max(b, 1e-9) > 30.0:
+            return None
+        return ell
+
+    full = _fit(pts)
+    if full is None:
+        return None
+    mean_r = 0.5 * sum(full["semi_axes_px"])
+    tol = max(3.0, 0.012 * mean_r)
+    # 点数较少时穷举 5 点最小子集；否则由固定种子的 RNG 采样
+    from itertools import combinations
+    subsets: list[Any] = []
+    if n <= 11:
+        subsets = list(combinations(range(n), 5))
+    else:
+        rng = np.random.default_rng(int(rng_seed))
+        seen: set[tuple[int, ...]] = set()
+        for _ in range(500):
+            idx = tuple(sorted(int(v) for v in rng.choice(n, size=5, replace=False)))
+            if idx not in seen:
+                seen.add(idx)
+                subsets.append(idx)
+    best_score = -1
+    best_med = float("inf")
+    best_ell: dict[str, Any] | None = None
+    for idx in subsets:
+        cand = _fit(pts[list(idx)])
+        if cand is None:
+            continue
+        err = _ellipse_radial_errors(pts, cand)
+        inl = err <= tol
+        cnt = int(inl.sum())
+        med = float(np.median(err))
+        if cnt > best_score or (cnt == best_score and med < best_med):
+            best_score, best_med, best_ell = cnt, med, cand
+    if best_ell is None or best_score < 5:
+        return full, {"method": "direct_fit", "n_points": n, "inliers": n,
+                      "outliers": 0, "rms_px": float(np.sqrt(np.mean(_ellipse_radial_errors(pts, full) ** 2)))}
+    err = _ellipse_radial_errors(pts, best_ell)
+    inliers = np.where(err <= tol)[0]
+    if len(inliers) >= 5:
+        refit = _fit(pts[inliers])
+        if refit is not None:
+            best_ell = refit
+            err = _ellipse_radial_errors(pts, best_ell)
+            inliers = np.where(err <= tol)[0]
+    if len(inliers) < 5:
+        return full, {"method": "direct_fit", "n_points": n, "inliers": n,
+                      "outliers": 0, "rms_px": float(np.sqrt(np.mean(_ellipse_radial_errors(pts, full) ** 2)))}
+    stats = {
+        "method": "ransac_ellipse" if len(inliers) < n else "direct_fit",
+        "n_points": n,
+        "inliers": int(len(inliers)),
+        "outliers": int(n - len(inliers)),
+        "outlier_indices": [int(i) for i in range(n) if i not in set(inliers.tolist())],
+        "rms_px": float(np.sqrt(np.mean(err[inliers] ** 2))),
+        "tolerance_px": float(tol),
+    }
+    return best_ell, stats
 
 
 def parse_ellipse_annotation(raw: Any, image_size: tuple[int, int] | list[int] | None = None) -> dict[str, Any]:
@@ -189,15 +300,12 @@ def parse_ellipse_annotation(raw: Any, image_size: tuple[int, int] | list[int] |
     if len(pts) < 3:
         raise ValueError("圆形桌面至少需要 3 个桌沿点（斜拍椭圆建议 >=5 个）")
     if len(pts) >= 5:
-        try:
-            center, size, angle = cv2.fitEllipse(pts.astype(np.float32).reshape(-1, 1, 2))
-            ell = _canonical_ellipse_from_cvfit(center, size, angle)
-            cx, cy = ell["center_px"]
-            a, b = ell["semi_axes_px"]
-            if a >= 2.0 and b >= 2.0 and math.isfinite(a) and math.isfinite(b):
-                return ell
-        except cv2.error:
-            pass
+        robust = _fit_robust_ellipse(pts)
+        if robust is not None:
+            ell, stats = robust
+            ell["points_px"] = ellipse_boundary_points(ell, 96).tolist()
+            ell["fit_stats"] = stats
+            return ell
     cx, cy, r = _fit_circle_ls(pts)
     if r < 2.0:
         raise ValueError(f"拟合得到的圆半径过小: {r}")

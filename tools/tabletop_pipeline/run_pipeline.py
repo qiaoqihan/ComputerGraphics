@@ -24,6 +24,7 @@ from .circle_table import (
     resolve_table_geometry,
     solve_circle_camera_pose,
 )
+from .corner_refine import refine_quad_corners_from_edges
 from .detect import detect_objects, resolve_model_path
 from .export_scene import export_scene_dir
 from .homography import rectify_top_image, rectify_top_image_with_H
@@ -116,6 +117,7 @@ def _apply_table_geometry(spec: dict[str, Any], ann: dict[str, Any], tag: str) -
     spec["table_cm"] = [float(v) for v in tg["table_cm"]]
     if tg.get("table_diameter_cm") is not None:
         spec["table_diameter_cm"] = float(tg["table_diameter_cm"])
+    spec["table_corner_radius_cm"] = float(tg.get("table_corner_radius_cm") or 0.0)
     for w in tg.get("warnings") or []:
         print(f"[{tag}] 桌面提示: {w}")
     return tg
@@ -130,8 +132,21 @@ def _circle_pose_brief(pose: dict[str, Any] | None) -> dict[str, Any] | None:
     return {k: pose.get(k) for k in keys if k in pose}
 
 
+def _refine_enabled(args: argparse.Namespace, spec: dict[str, Any], ann: dict[str, Any]) -> bool:
+    if getattr(args, "no_refine_corners", False):
+        return False
+    return bool(spec.get("refine_table_corners", ann.get("refine_table_corners", True)))
+
+
+def _refine_brief(ref: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not ref:
+        return None
+    return {k: ref.get(k) for k in ("applied", "moved_corners", "max_shift_px", "mean_shift_px",
+                                    "area_ratio", "note") if k in ref}
+
+
 def _ensure_rectified_top(root: str | Path, scene: str, spec: dict[str, Any], ann: dict[str, Any],
-                          px_per_cm: float) -> tuple[Path, np.ndarray, np.ndarray, Path, dict[str, Any]]:
+                          px_per_cm: float, refine_corners: bool = True) -> tuple[Path, np.ndarray, np.ndarray, Path, dict[str, Any]]:
     input_dir = scene_input_dir(root, scene)
     top_path = _resolve_top_path(input_dir)
     wdir = ensure_dir(work_dir(root, scene))
@@ -216,6 +231,17 @@ def _ensure_rectified_top(root: str | Path, scene: str, spec: dict[str, Any], an
         if top_comp.get("note"):
             print(f"[top] 说明：{top_comp['note']}")
     img = imread_unicode(top_path)
+    top_refine = None
+    if refine_corners:
+        top_refine = refine_quad_corners_from_edges(img, corners)
+        if top_refine.get("applied"):
+            corners = np.asarray(top_refine["corners_px"], dtype=np.float64)
+            top_comp["corners_px"] = corners.tolist()
+        save_json(wdir / "top_corner_refinement.json", top_refine)
+        print(f"[top] 角点边缘精修: applied={top_refine.get('applied')} "
+              f"moved={top_refine.get('moved_corners')} "
+              f"max_shift={top_refine.get('max_shift_px', 0.0):.2f}px "
+              f"mean={top_refine.get('mean_shift_px', 0.0):.2f}px")
     rect, H, _M = rectify_top_image(img, corners, spec["table_cm"], px_per_cm)
     rect_path = wdir / "top_rectified.png"
     imwrite_unicode(rect_path, rect)
@@ -224,11 +250,13 @@ def _ensure_rectified_top(root: str | Path, scene: str, spec: dict[str, Any], an
         "H_img_to_world_cm": H, "table_cm": spec["table_cm"],
         "px_per_cm": px_per_cm, "corners_px": corners,
         "corner_completion": _completion_brief(top_comp),
+        "corner_refinement": _refine_brief(top_refine),
     })
     if top_comp.get("missing_index") is not None:
         save_json(wdir / "top_corner_completion.json", _completion_brief(top_comp))
     top_comp["table_shape"] = "rect"
     top_comp["ellipse"] = None
+    top_comp["corner_refinement"] = _refine_brief(top_refine)
     return top_path, rect, H, rect_path, top_comp
 
 
@@ -238,7 +266,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     spec, spec_path = _load_spec(root, scene, args.spec)
     ann = load_annotations(root, scene)
     _apply_table_geometry(spec, ann, "prepare")
-    top_path, rect, H, rect_path, top_comp = _ensure_rectified_top(root, scene, spec, ann, args.px_per_cm)
+    top_path, rect, H, rect_path, top_comp = _ensure_rectified_top(
+        root, scene, spec, ann, args.px_per_cm,
+        refine_corners=_refine_enabled(args, spec, ann))
     wdir = ensure_dir(work_dir(root, scene))
     pdir = ensure_dir(process_dir(root, scene))
 
@@ -285,9 +315,10 @@ def cmd_build(args: argparse.Namespace) -> int:
     pdir = ensure_dir(process_dir(root, scene))
 
     top_path, rect_top, H, _rect_path, top_comp = _ensure_rectified_top(
-        root, scene, spec, ann, args.px_per_cm)
-    if top_comp.get("missing_index") is not None:
-        # 内存中使用补全后的四角，供检测叠加图/后续步骤统一使用（不写回源 annotations）
+        root, scene, spec, ann, args.px_per_cm,
+        refine_corners=_refine_enabled(args, spec, ann))
+    if top_comp.get("missing_index") is not None or (top_comp.get("corner_refinement") or {}).get("applied"):
+        # 内存中使用补全/精修后的四角，供检测叠加图/后续步骤统一使用（不写回源 annotations）
         ann = {**ann, "top_corners": top_comp["corners_px"]}
     det_path = wdir / "detections.json"
     detections = load_json(det_path) if det_path.exists() else []
@@ -345,6 +376,23 @@ def cmd_build(args: argparse.Namespace) -> int:
             if view1_comp.get("note"):
                 print(f"[view1] 说明：{view1_comp['note']}")
             ann = {**ann, "view1_corners": view1_corners}
+        view1_refine = None
+        if _refine_enabled(args, spec, ann):
+            try:
+                v1_img = imread_unicode(view1_path)
+                view1_refine = refine_quad_corners_from_edges(v1_img, view1_corners)
+                if view1_refine.get("applied"):
+                    view1_corners = np.asarray(view1_refine["corners_px"], dtype=np.float64)
+                    view1_comp["corners_px"] = view1_corners.tolist()
+                    ann = {**ann, "view1_corners": view1_corners}
+                save_json(wdir / "view1_corner_refinement.json", view1_refine)
+                print(f"[view1] 角点边缘精修: applied={view1_refine.get('applied')} "
+                      f"moved={view1_refine.get('moved_corners')} "
+                      f"max_shift={view1_refine.get('max_shift_px', 0.0):.2f}px "
+                      f"mean={view1_refine.get('mean_shift_px', 0.0):.2f}px")
+            except Exception as e:
+                print(f"[view1] 提示：角点边缘精修跳过（{e}）")
+        view1_comp["corner_refinement"] = _refine_brief(view1_refine)
         camera_pose = solve_camera_pose(view1_path, view1_corners, spec["table_cm"],
                                         spec.get("camera"), eval_points=ann.get("eval_points"))
 
@@ -368,6 +416,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             "camera_in_front_of_table": camera_pose["camera_in_front_of_table"],
             "calibration_type": camera_pose.get("calibration_type", "solvePnP_rect_corners"),
             "view1_corner_completion": _completion_brief(view1_comp) if table_shape != "circle" else None,
+            "view1_corner_refinement": _refine_brief(view1_comp.get("corner_refinement"))
+            if table_shape != "circle" else None,
         }
         if table_shape == "circle":
             camera_metrics.update({
@@ -622,6 +672,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--det-only", action="store_true", help="只用检测权重（不用 seg）")
         p.add_argument("--no-yolo", action="store_true", help="不跑 YOLO（仅人工补标/规格兜底）")
         p.add_argument("--device", default=None, help="ultralytics device，如 cpu / 0")
+        p.add_argument("--no-refine-corners", action="store_true",
+                       help="关闭桌边直线鲁棒角点精修（默认开启；圆角/被遮挡角时由边线交点恢复虚拟尖角）")
 
     p = sub.add_parser("prepare", help="校正俯拍 + YOLO 检测 + 生成检测过程图")
     add_common(p); add_prepare_args(p)
@@ -630,6 +682,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p)
     p.add_argument("--px-per-cm", type=float, default=8.0)
     p.add_argument("--skip-validate", action="store_true")
+    p.add_argument("--no-refine-corners", action="store_true",
+                   help="关闭桌边直线鲁棒角点精修（默认开启）")
 
     p = sub.add_parser("all", help="prepare + build")
     add_common(p); add_prepare_args(p)

@@ -19,9 +19,11 @@ from .asset_norm import inspect_asset_dims
 from .geometry import (
     OrientedFootprint,
     clamp_inside_circular_table,
+    clamp_inside_rounded_table,
     clamp_inside_table,
     footprint_aabb,
     footprint_inside_circle,
+    footprint_inside_rounded_table,
     norm_angle_90,
     obb_overlap,
     wrap_angle_deg,
@@ -196,6 +198,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
     table_shape = tg["table_shape"]
     table_cm = [float(v) for v in tg["table_cm"]]
     W, D, T = table_cm[0], table_cm[1], table_cm[2]
+    table_corner_radius = float(tg.get("table_corner_radius_cm") or 0.0)
     table_diameter = float(tg["table_diameter_cm"]) if tg.get("table_diameter_cm") is not None else None
     table_height = float(spec.get("table_height_cm", 75.0))
 
@@ -644,6 +647,10 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 nx, nz, dx, dz = clamp_inside_circular_table(
                     cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
                     W, margin=table_margin_cm)
+            elif table_corner_radius > 1e-6:
+                nx, nz, dx, dz = clamp_inside_rounded_table(
+                    cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                    W, D, table_corner_radius, margin=table_margin_cm)
             else:
                 nx, nz, dx, dz = clamp_inside_table(
                     cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
@@ -678,6 +685,13 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                     warnings.append(
                         f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm "
                         "外接圆超出圆形桌面可用直径，无法完全置于桌面内，请检查标注 / 尺寸")
+                elif (_it == 0 and table_corner_radius > 1e-6
+                      and not footprint_inside_rounded_table(
+                          cx, cz, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                          W, D, table_corner_radius, table_margin_cm)):
+                    warnings.append(
+                        f"{e['id']}: 底面尺寸 {e['collision_width_cm']:.1f}x{e['collision_depth_cm']:.1f}cm "
+                        "超出圆角桌面可用范围，请检查标注 / 尺寸 / table_corner_radius_cm")
             if abs(dx) > 1e-6 or abs(dz) > 1e-6:
                 _move_with_children(e["id"], dx, dz, adjusted)
                 changed = True
@@ -689,6 +703,10 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 return footprint_inside_circle(
                     cx_, cz_, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
                     W, table_margin_cm)
+            if table_corner_radius > 1e-6:
+                return footprint_inside_rounded_table(
+                    cx_, cz_, e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"],
+                    W, D, table_corner_radius, table_margin_cm)
             x0, z0, x1, z1 = footprint_aabb(
                 cx_, cz_,
                 e["collision_width_cm"], e["collision_depth_cm"], e["yaw_deg"])
@@ -781,6 +799,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
         "table_cm": [W, D, T],
         "table_shape": table_shape,
         "table_diameter_cm": table_diameter,
+        "table_corner_radius_cm": table_corner_radius,
         "table_height_cm": table_height,
         "scale_reference": spec.get("scale_reference", ""),
         "objects": entries,

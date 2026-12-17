@@ -1363,5 +1363,115 @@ class TestCircleTable(unittest.TestCase):
             self.assertEqual(res["atlas"].ndim, 3)
 
 
+class TestRobustGeometryImprovements(unittest.TestCase):
+    def test_rounded_rect_geometry_clamp_and_layout(self):
+        from tabletop_pipeline.circle_table import resolve_table_geometry
+        from tabletop_pipeline.geometry import (
+            clamp_inside_rounded_table,
+            footprint_inside_rounded_table,
+            rounded_rect_sdf,
+        )
+        from tabletop_pipeline.layout import solve_layout
+
+        # SDF：外正内负，圆角处比尖角更早越界
+        self.assertLess(rounded_rect_sdf(49.0, 0.0, 50.0, 30.0, 10.0), 0.0)
+        self.assertGreater(rounded_rect_sdf(49.0, 29.0, 50.0, 30.0, 10.0), 0.0)
+        # 放在圆角外侧的物体应被投影回圆角桌面内
+        x, z, dx, dz = clamp_inside_rounded_table(
+            45.0, 25.0, 10.0, 10.0, 0.0, 100.0, 60.0, 12.0, margin=0.4)
+        self.assertLess(dx, 0.0)
+        self.assertLess(dz, 0.0)
+        self.assertTrue(footprint_inside_rounded_table(
+            x, z, 10.0, 10.0, 0.0, 100.0, 60.0, 12.0, margin=0.4))
+
+        tg = resolve_table_geometry({"table_cm": [120, 60, 3], "table_corner_radius_cm": 100.0})
+        self.assertAlmostEqual(tg["table_corner_radius_cm"], 0.42 * 60.0, places=5)
+        self.assertTrue(tg["warnings"])
+
+        s = 8.0
+        W, D = 100.0, 60.0
+        H = np.array([[1.0 / s, 0.0, -W / 2.0], [0.0, 1.0 / s, -D / 2.0], [0.0, 0.0, 1.0]])
+        bbox = [(45.0 - 5.0 + W / 2.0) * s, (25.0 - 5.0 + D / 2.0) * s,
+                (45.0 + 5.0 + W / 2.0) * s, (25.0 + 5.0 + D / 2.0) * s]
+        spec = {
+            "scene": "t", "table_cm": [100.0, 60.0, 3.0],
+            "table_corner_radius_cm": 12.0,
+            "objects": [{"id": "box1", "label": "box", "source": "procedural", "shape": "box",
+                         "height_cm": 8.0}],
+        }
+        ann = {"manual_boxes": [{"id": "box1", "label": "box", "bbox": bbox, "yaw_deg": 0.0}]}
+        layout = solve_layout(spec, [], ann, H, input_root=".", spec_dir=".", max_iters=20)
+        self.assertAlmostEqual(layout["table_corner_radius_cm"], 12.0, places=5)
+        ent = layout["objects"][0]
+        cx, cz = ent["center_xz_cm"]
+        self.assertLess(cx, 45.0)
+        self.assertLess(cz, 25.0)
+        self.assertTrue(footprint_inside_rounded_table(
+            cx, cz, ent["collision_width_cm"], ent["collision_depth_cm"], ent["yaw_deg"],
+            100.0, 60.0, 12.0, margin=0.35))
+        self.assertEqual(layout["collisions_remaining"], [])
+
+    def test_rounded_rect_desk_mesh(self):
+        from tabletop_pipeline.procedural import build_object
+
+        top_tex = np.full((256, 256, 3), 128, dtype=np.uint8)
+        res = build_object(
+            "desk",
+            {"width": 120.0, "depth": 60.0, "thickness": 3.0, "height": 75.0,
+             "table_shape": "rect", "corner_radius": 8.0},
+            textures={"top": top_tex}, style={}, label="desk")
+        mesh = res["mesh"]
+        verts = np.asarray(mesh.verts, dtype=float)
+        self.assertAlmostEqual(float(verts[:, 1].max()), 0.0, places=5)
+        self.assertAlmostEqual(float(verts[:, 1].min()), -75.0, places=5)
+        self.assertLessEqual(float(np.abs(verts[:, 0]).max()), 60.001)
+        self.assertLessEqual(float(np.abs(verts[:, 2]).max()), 30.001)
+        # 圆角桌板不存在同时接近 (60, 30) 的尖角顶点
+        self.assertFalse(bool(np.any((np.abs(verts[:, 0]) > 59.0) & (np.abs(verts[:, 2]) > 29.0))))
+        self.assertGreater(mesh.num_faces, 150)
+
+    def test_robust_ellipse_with_outlier(self):
+        from tabletop_pipeline.circle_table import ellipse_boundary_points, parse_ellipse_annotation
+
+        ell = {"center_px": [300.0, 200.0], "semi_axes_px": [180.0, 90.0], "angle_deg": 20.0}
+        pts = ellipse_boundary_points(ell, 24)
+        pts[7] = [700.0, 520.0]  # 一个明显离群点
+        fit = parse_ellipse_annotation({"points": pts.tolist()})
+        self.assertTrue(np.allclose(fit["center_px"], [300.0, 200.0], atol=1.0))
+        self.assertTrue(np.allclose(fit["semi_axes_px"], [180.0, 90.0], atol=1.5))
+        self.assertAlmostEqual(fit["angle_deg"], 20.0, delta=0.5)
+        stats = fit.get("fit_stats") or {}
+        self.assertEqual(stats.get("outlier_indices"), [7])
+        self.assertEqual(stats.get("inliers"), 23)
+
+    def test_corner_refine_rounded_and_occluded(self):
+        import cv2
+        from tabletop_pipeline.corner_refine import refine_quad_corners_from_edges
+
+        truth = np.array([[170.0, 120.0], [1030.0, 120.0], [1030.0, 680.0], [170.0, 680.0]])
+        mask = np.zeros((800, 1200), dtype=np.uint8)
+        cv2.rectangle(mask, (170, 120), (1030, 680), 255, -1)
+        r = 55
+        for x0, y0, cx, cy in [(170, 120, 225, 175), (975, 120, 975, 175),
+                               (975, 625, 975, 625), (170, 625, 225, 625)]:
+            cv2.rectangle(mask, (x0, y0), (x0 + r - 1, y0 + r - 1), 0, -1)
+            cv2.circle(mask, (cx, cy), r, 255, -1)
+        img = np.full((800, 1200, 3), 120, dtype=np.uint8)
+        img[mask > 0] = (225, 225, 225)
+        img = cv2.GaussianBlur(img, (0, 0), 1.2)
+        d = r * (1.0 - 1.0 / math.sqrt(2.0))
+        rough = truth + np.array([[d, d], [-d, d], [-d, -d], [d, -d]])
+        ref = refine_quad_corners_from_edges(img, rough)
+        self.assertTrue(ref["applied"])
+        err = np.linalg.norm(np.asarray(ref["corners_px"], float) - truth, axis=1)
+        self.assertLess(float(err.max()), 1.5)
+        # 左上角局部遮挡时，其他三条边仍应稳定恢复虚拟尖角
+        img2 = img.copy()
+        img2[80:220, 120:260] = (20, 20, 20)
+        ref2 = refine_quad_corners_from_edges(img2, rough)
+        err2 = np.linalg.norm(np.asarray(ref2["corners_px"], float) - truth, axis=1)
+        self.assertLess(float(err2.max()), 1.5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
