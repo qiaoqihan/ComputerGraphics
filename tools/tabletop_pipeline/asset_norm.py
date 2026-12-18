@@ -520,10 +520,13 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
                     allow_texture_drop_on_decimate: bool = False,
                     write_mtl_map: bool = True,
                     file_stem: str | None = None,
-                    target_extents_cm: tuple[float, float, float] | None = None) -> dict[str, Any]:
+                    target_extents_cm: tuple[float, float, float] | None = None,
+                    target_height_cm: float | None = None) -> dict[str, Any]:
     """把外部资产归一化并写出到场景目录（OBJ/MTL/PNG，单位=Dandelion 单位）。
 
     up_axis="auto" 时启用自动轴对齐（参考 TabletopGen final_xy_alignment）。
+    target_height_cm 非空时在保持 XZ 足迹（长边 target_long_cm）不变的前提下，
+    单独按目标高度校正 Y 向比例（用于规格中已按实拍标定高度的外部资产）。
     """
     import trimesh
 
@@ -661,7 +664,7 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
                 "保留原面数。建议在 Tripo/混元导出时选择低面数。")
             out_faces = int(len(F))
 
-    # 5) 归一化：XZ 居中、底面 y=0、长边 = target_long_cm
+    # 5) 归一化：XZ 居中、底面 y=0、长边 = target_long_cm（可选按标定高度校正 Y）
     min_v = V.min(axis=0)
     max_v = V.max(axis=0)
     ext = max_v - min_v
@@ -669,10 +672,14 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
     if long_raw < 1e-9:
         raise ValueError(f"资产尺寸异常（长边为 0）: {src_path}")
     scale_cm = float(target_long_cm) / long_raw
+    scale_y = 1.0
+    if target_height_cm is not None and float(target_height_cm) > 1e-6 and ext[1] > 1e-9:
+        raw_h_cm = float(ext[1]) * scale_cm
+        scale_y = max(0.05, min(20.0, float(target_height_cm) / raw_h_cm))
     cx, cz = (min_v[0] + max_v[0]) / 2.0, (min_v[2] + max_v[2]) / 2.0
     V = V - np.array([cx, min_v[1], cz], dtype=np.float64)
-    V = V * scale_cm
-    size_cm = [float(ext[0] * scale_cm), float(ext[1] * scale_cm), float(ext[2] * scale_cm)]
+    V = V * np.array([scale_cm, scale_cm * scale_y, scale_cm], dtype=np.float64)
+    size_cm = [float(ext[0] * scale_cm), float(ext[1] * scale_cm * scale_y), float(ext[2] * scale_cm)]
     V_units = V / 10.0  # Dandelion 单位
 
     # 6) 贴图与材质

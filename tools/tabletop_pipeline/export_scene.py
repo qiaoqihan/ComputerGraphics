@@ -224,12 +224,23 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
     if desk_tex is None:
         desk_tex = None  # build_object 会用程序化木纹
     desk_style = {
-        "leg_size_cm": spec.get("desk_leg_size_cm", 5.0),
         "table_shape": table_shape,
         "table_corner_radius_cm": table_corner_radius,
         "leg_style": spec.get("desk_leg_style", "pedestal" if table_shape == "circle" else "legs"),
         "desk_segments": spec.get("desk_segments", 96),
     }
+    if spec.get("desk_leg_size_cm") is not None:
+        desk_style["leg_size_cm"] = spec.get("desk_leg_size_cm")
+    elif table_shape != "circle":
+        desk_style["leg_size_cm"] = 5.0
+    if spec.get("desk_leg_ring_frac") is not None:
+        desk_style["leg_ring_frac"] = spec.get("desk_leg_ring_frac")
+    if spec.get("desk_leg_foot_ring_frac") is not None:
+        desk_style["leg_foot_ring_frac"] = spec.get("desk_leg_foot_ring_frac")
+    if spec.get("desk_leg_azimuth_deg") is not None:
+        desk_style["leg_azimuth_deg"] = spec.get("desk_leg_azimuth_deg")
+    if spec.get("desk_leg_foot_azimuth_offset_deg") is not None:
+        desk_style["leg_foot_azimuth_offset_deg"] = spec.get("desk_leg_foot_azimuth_offset_deg")
     desk = build_object("desk",
                         {"width": W, "depth": D, "thickness": T, "height": table_height,
                          "table_shape": table_shape, "corner_radius": table_corner_radius},
@@ -364,9 +375,11 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
             up_axis = spec_obj.get("up_axis", "Y")
             base_off = float(spec_obj.get("asset_yaw_offset_deg", 0.0))
             target_ext = None
-            if str(up_axis).upper() == "AUTO" and spec_obj.get("height_cm") is not None:
-                target_ext = (float(entry["width_cm"]), float(entry["depth_cm"]),
-                              float(spec_obj["height_cm"]))
+            target_height = None
+            if spec_obj.get("height_cm") is not None:
+                target_height = float(spec_obj["height_cm"])
+                if str(up_axis).upper() == "AUTO":
+                    target_ext = (float(entry["width_cm"]), float(entry["depth_cm"]), target_height)
             info = inspect_asset_dims(asset_path, up_axis, base_off,
                                       target_extents_cm=target_ext)
             ext = info["extents_raw"]
@@ -376,7 +389,7 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
             res = normalize_asset(asset_path, output_dir, name=mesh_name, target_long_cm=float(entry["width_cm"]),
                                   up_axis=up_axis, yaw_offset_deg=total_off, max_faces=mf,
                                   allow_texture_drop_on_decimate=allow_drop, file_stem=stem,
-                                  target_extents_cm=target_ext)
+                                  target_extents_cm=target_ext, target_height_cm=target_height)
             groups.append({
                 "filename": res["obj_file"],
                 "metadata": {"name": mesh_name,

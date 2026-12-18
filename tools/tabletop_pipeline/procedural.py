@@ -269,6 +269,62 @@ def add_box(mesh: ProcMesh, x0: float, x1: float, y0: float, y1: float, z0: floa
     mesh.add_quad_unshared([A, D, H, E], _uv_side(rs))        # 左面 -X
 
 
+def make_brushed_metal_texture(size: tuple[int, int] = (128, 512)) -> np.ndarray:
+    """拉丝镀铬金属侧壁纹理（BGR，[0,1]）：沿腿长方向的圆柱反射亮带 + 细拉丝纹。"""
+    h, w = int(size[1]), int(size[0])
+    rng = np.random.default_rng(20260718)
+    x = np.linspace(0.0, 1.0, w, dtype=np.float64)
+    # 方管四周近似圆柱反射：主亮带 + 副高光 + 两侧压暗，避免出现平淡灰塑料感
+    profile = (0.58 + 0.34 * np.exp(-((x - 0.32) / 0.18) ** 2)
+               + 0.18 * np.exp(-((x - 0.76) / 0.10) ** 2)
+               - 0.20 * np.exp(-(x / 0.035) ** 2)
+               - 0.20 * np.exp(-((x - 1.0) / 0.035) ** 2))
+    col = np.clip(profile + 0.030 * rng.standard_normal(w), 0.10, 1.0)
+    y = np.linspace(0.0, 1.0, h, dtype=np.float64)[:, None]
+    shade = 0.94 + 0.06 * np.cos((y - 0.5) * math.pi)
+    lum = np.clip(col[None, :] * shade + 0.010 * rng.standard_normal((h, w)), 0.0, 1.0)
+    b = lum * 0.96
+    g = lum * 0.93
+    r = lum * 0.90
+    return np.stack([b, g, r], axis=-1).astype(np.float32)
+
+
+def add_square_tube_leg(mesh: ProcMesh, top_center: tuple[float, float, float],
+                        foot_center: tuple[float, float, float], side_cm: float,
+                        uv_rect: tuple[float, float, float, float]) -> None:
+    """添加一根方形截面金属管桌腿；截面边方向取腿中心在 XZ 平面的径向/切向。"""
+    tx, ty, tz = [float(v) for v in top_center]
+    bx, by, bz = [float(v) for v in foot_center]
+    side = max(0.2, float(side_cm))
+    q = 0.5 * side
+    mx, mz = 0.5 * (tx + bx), 0.5 * (tz + bz)
+    rr = math.hypot(mx, mz)
+    if rr > 1e-6:
+        ca, sa = mx / rr, mz / rr
+    else:
+        ca, sa = 1.0, 0.0
+    offsets = [(-q, -q), (q, -q), (q, q), (-q, q)]
+
+    def pt(c: tuple[float, float, float], dr: float, dt: float) -> tuple[float, float, float]:
+        return (c[0] + dr * ca - dt * sa, c[1], c[2] + dr * sa + dt * ca)
+
+    top = (tx, ty, tz)
+    foot = (bx, by, bz)
+    center = (mx, 0.5 * (ty + by), mz)
+    u0, v0, u1, v1 = uv_rect
+    for i in range(4):
+        j = (i + 1) % 4
+        pts = [pt(foot, *offsets[i]), pt(foot, *offsets[j]), pt(top, *offsets[j]), pt(top, *offsets[i])]
+        uvs = [(u0, v1), (u1, v1), (u1, v0), (u0, v0)]
+        mesh.add_quad_outward(pts, uvs, center)
+    # 底盖朝下、顶盖朝上（顶盖嵌入桌板底面内，避免共面闪烁）
+    cap_uvs = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+    mesh.add_quad_outward([pt(foot, *o) for o in offsets], cap_uvs,
+                          (mx, ty + 1.0, mz))
+    mesh.add_quad_outward([pt(top, *o) for o in offsets], cap_uvs,
+                          (mx, by - 1.0, mz))
+
+
 def _solid_bgr(rgb01: tuple[float, float, float], shade: float = 1.0) -> tuple[int, int, int]:
     r, g, b = [int(max(0, min(255, round(255 * c * shade)))) for c in rgb01]
     return b, g, r
@@ -1564,7 +1620,7 @@ def add_textured_disk_top(mesh: ProcMesh, cx: float, cz: float, radius: float, y
 
 def _add_round_desk(shape_style: dict[str, Any], dims: dict[str, Any], top_img: np.ndarray,
                     mesh_kd: tuple[float, float, float]) -> dict[str, Any]:
-    """圆形桌面：倒角圆盘桌面 + 中柱圆盘底座（或四腿）+ 俯拍贴图圆面。"""
+    """圆形桌面：倒角圆盘桌面 + 近桌沿四根方形镀铬金属腿（或中柱圆盘底座）+ 俯拍贴图圆面。"""
     D = float(dims["width"])
     R = D / 2.0
     T = float(dims.get("thickness", 3.0))
@@ -1572,11 +1628,16 @@ def _add_round_desk(shape_style: dict[str, Any], dims: dict[str, Any], top_img: 
     bevel = min(float(shape_style.get("bevel_cm", 0.5)), 0.35 * T, 0.05 * R)
     bevel = max(0.05, bevel)
     seg = max(48, int(shape_style.get("desk_segments", 96)))
+    leg_style = str(shape_style.get("leg_style", shape_style.get("table_leg_style", "pedestal"))).lower()
+    metal_legs = leg_style in ("legs", "four_legs", "4legs", "square_legs", "chrome_legs")
     top_h = 1024
     top_w = 1024
-    atlas = Atlas(top_w + 256, top_h)
+    # 图集布局：[顶面俯拍贴图 | 桌面侧壁纯色 | 金属腿拉丝高光条]
+    atlas = Atlas(top_w + (384 if metal_legs else 256), top_h)
     top_rect = atlas.place(top_img, (0, 0, top_w, top_h))
     side_rect = atlas.solid(mesh_kd, (top_w, 0, top_w + 256, top_h))
+    metal_rect = (atlas.place(make_brushed_metal_texture(), (top_w + 256, 0, top_w + 384, top_h))
+                  if metal_legs else side_rect)
     mesh = ProcMesh()
     # 顶面圆盘：内缩 bevel，外沿圆角倒角与柱面共享环顶点 -> 轮廓平滑高光
     add_textured_disk_top(mesh, 0.0, 0.0, R - bevel, 0.0, top_rect, full_radius=R, segments=seg)
@@ -1593,25 +1654,51 @@ def _add_round_desk(shape_style: dict[str, Any], dims: dict[str, Any], top_img: 
     uvc = ((side_rect[0] + side_rect[2]) * 0.5, (side_rect[1] + side_rect[3]) * 0.5)
     add_disk(mesh, 0.0, 0.0, R - bevel, -T, segments=seg, uv_center=uvc, up=False)
 
-    leg_style = str(shape_style.get("leg_style", shape_style.get("table_leg_style", "pedestal"))).lower()
-    if leg_style in ("legs", "four_legs", "4legs"):
-        leg_r = max(1.6, min(2.8, 0.030 * D))
-        leg_ring = 0.60 * R
-        for k in range(4):
-            ang = math.pi * 0.25 + k * math.pi * 0.5
-            lx, lz = leg_ring * math.cos(ang), leg_ring * math.sin(ang)
-            add_cylinder(mesh, lx, -H, lz, leg_r, H - T, segments=20, uv_rect=side_rect)
-    else:
-        # 单柱中脚 + 圆盘底座（常见圆形餐桌/会议桌结构）
-        col_r = max(2.8, min(0.16 * R, 0.055 * D))
-        foot_t = min(3.2, max(1.8, 0.35 * max(H - T, 1.0)))
-        foot_r = min(0.56 * R, max(10.0, 0.30 * D))
-        add_cylinder(mesh, 0.0, -H, 0.0, foot_r, foot_t, segments=max(48, seg // 2), uv_rect=side_rect)
-        col_h = max(1.0, H - T - foot_t)
-        add_cylinder(mesh, 0.0, -T - col_h, 0.0, col_r, col_h, segments=32, uv_rect=side_rect)
-        # 柱顶/柱脚小圆环过渡（细圆台），让桌面下方有真实承托
-        add_cylinder(mesh, 0.0, -T - 2.2, 0.0, col_r * 1.65, 2.2, segments=32, uv_rect=side_rect)
-        add_cylinder(mesh, 0.0, -H + foot_t, 0.0, col_r * 1.45, 1.6, segments=32, uv_rect=side_rect)
+    if metal_legs:
+        # 方形镀铬管腿贴近桌沿布置：俯视斜拍时能从桌沿下方露出，与实拍金属方管一致。
+        # 截面按径向/切向对齐，控制中心半径使外角不超出桌沿半径 R。
+        s_raw = shape_style.get("leg_size_cm")
+        if s_raw is None:
+            leg_side = max(2.2, min(4.0, 0.0375 * D))
+        else:
+            leg_side = float(s_raw)
+        leg_side = max(1.2, min(leg_side, 0.24 * R))
+        half = 0.5 * leg_side
+        # 外角半径 sqrt((r + half)^2 + half^2) <= R - margin  =>  中心半径上限
+        max_center = math.sqrt(max((R - 0.05) ** 2 - half * half, 1.0)) - half
+        max_center = max(0.05 * R, max_center)
+        ring_raw = shape_style.get("leg_ring_frac")
+        ring_frac = 0.96 if ring_raw is None else max(0.30, min(1.0, float(ring_raw)))
+        foot_ring_raw = shape_style.get("leg_foot_ring_frac")
+        foot_ring_frac = ring_frac if foot_ring_raw is None else max(0.30, min(1.0, float(foot_ring_raw)))
+        top_ring = min(max_center, max(0.05 * R, ring_frac * R))
+        foot_ring = min(max_center, max(0.05 * R, foot_ring_frac * R))
+        az_raw = shape_style.get("leg_azimuth_deg")
+        az = math.radians(45.0 if az_raw is None else float(az_raw))
+        foot_az_off_raw = shape_style.get("leg_foot_azimuth_offset_deg")
+        foot_az_off = math.radians(0.0 if foot_az_off_raw is None else float(foot_az_off_raw))
+        if H > T + 0.5:
+            leg_top_y = -T + min(0.35, 0.40 * T)  # 腿顶略嵌入桌板，避免顶盖共面闪烁
+            for k in range(4):
+                ang = az + k * math.pi * 0.5
+                foot_ang = ang + foot_az_off
+                tx, tz = top_ring * math.cos(ang), top_ring * math.sin(ang)
+                fcx, fcz = foot_ring * math.cos(foot_ang), foot_ring * math.sin(foot_ang)
+                add_square_tube_leg(mesh, (tx, leg_top_y, tz), (fcx, -H, fcz), leg_side, metal_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": shape_style.get("color", (0.55, 0.42, 0.30)),
+                "ks": float(shape_style.get("ks", 0.20)), "ns": float(shape_style.get("ns", 40.0))}
+
+    # 单柱中脚 + 圆盘底座（常见圆形餐桌/会议桌结构）
+    col_r = max(2.8, min(0.16 * R, 0.055 * D))
+    foot_t = min(3.2, max(1.8, 0.35 * max(H - T, 1.0)))
+    foot_r = min(0.56 * R, max(10.0, 0.30 * D))
+    add_cylinder(mesh, 0.0, -H, 0.0, foot_r, foot_t, segments=max(48, seg // 2), uv_rect=side_rect)
+    col_h = max(1.0, H - T - foot_t)
+    add_cylinder(mesh, 0.0, -T - col_h, 0.0, col_r, col_h, segments=32, uv_rect=side_rect)
+    # 柱顶/柱脚小圆环过渡（细圆台），让桌面下方有真实承托
+    add_cylinder(mesh, 0.0, -T - 2.2, 0.0, col_r * 1.65, 2.2, segments=32, uv_rect=side_rect)
+    add_cylinder(mesh, 0.0, -H + foot_t, 0.0, col_r * 1.45, 1.6, segments=32, uv_rect=side_rect)
     return {"mesh": mesh, "atlas": atlas.img,
             "kd": shape_style.get("color", (0.55, 0.42, 0.30)),
             "ks": float(shape_style.get("ks", 0.06)), "ns": float(shape_style.get("ns", 12.0))}

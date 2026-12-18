@@ -1503,6 +1503,48 @@ class TestCircleTable(unittest.TestCase):
             self.assertFalse(bool(np.any((np.abs(verts[:, 0]) > 55) & (np.abs(verts[:, 2]) > 55))))
             self.assertEqual(res["atlas"].ndim, 3)
 
+    def test_round_desk_chrome_square_legs_near_rim(self):
+        """圆桌 legs 样式：四根方形金属管腿贴近桌沿、方位角可控且不越出桌沿。"""
+        from tabletop_pipeline.procedural import build_object, make_brushed_metal_texture
+
+        top_tex = np.full((64, 64, 3), 160, dtype=np.uint8)
+        D, H, T = 80.0, 75.0, 3.0
+        res = build_object(
+            "desk",
+            {"width": D, "depth": D, "thickness": T, "height": H, "table_shape": "circle"},
+            textures={"top": top_tex},
+            style={"table_shape": "circle", "leg_style": "legs", "leg_size_cm": 3.0,
+                   "leg_ring_frac": 0.96, "leg_azimuth_deg": 45.0},
+            label="desk",
+        )
+        verts = np.asarray(res["mesh"].verts, dtype=float)
+        radii = np.hypot(verts[:, 0], verts[:, 2])
+        self.assertLessEqual(float(radii.max()), D / 2.0 + 1e-6)
+        self.assertAlmostEqual(float(verts[:, 1].min()), -H, places=5)
+        foot = verts[np.abs(verts[:, 1] + H) < 1e-6]
+        ang = np.degrees(np.arctan2(foot[:, 2], foot[:, 0]))
+        for target in (45.0, 135.0, 225.0, 315.0):
+            delta = (ang - target + 180.0) % 360.0 - 180.0
+            self.assertGreaterEqual(int(np.sum(np.abs(delta) < 10.0)), 8)
+        # 金属贴图具有明显明暗反射条带，而非单一纯色
+        metal = make_brushed_metal_texture()
+        self.assertGreater(float(metal.std()), 0.05)
+        self.assertEqual(res["atlas"].shape[1], 1024 + 384)
+
+        # 轻微外撇 + 切向偏转：脚端仍不越出桌沿，高度仍落到地面
+        res2 = build_object(
+            "desk",
+            {"width": D, "depth": D, "thickness": T, "height": H, "table_shape": "circle"},
+            textures={"top": top_tex},
+            style={"table_shape": "circle", "leg_style": "legs", "leg_size_cm": 3.0,
+                   "leg_ring_frac": 0.88, "leg_foot_ring_frac": 0.96,
+                   "leg_azimuth_deg": 45.0, "leg_foot_azimuth_offset_deg": 6.0},
+            label="desk",
+        )
+        verts2 = np.asarray(res2["mesh"].verts, dtype=float)
+        self.assertLessEqual(float(np.hypot(verts2[:, 0], verts2[:, 2]).max()), D / 2.0 + 1e-6)
+        self.assertAlmostEqual(float(verts2[:, 1].min()), -H, places=5)
+
 
 class TestRobustGeometryImprovements(unittest.TestCase):
     def test_rounded_rect_table_region_mask(self):
@@ -2142,6 +2184,26 @@ class TestReviewOptimizations(unittest.TestCase):
                 self.assertAlmostEqual(got, want, places=5)
             # 首顶点对应的 vt 也保持一致（源 vt0 = (0,0)）
             self.assertAlmostEqual(vt_v[0], 0.0, places=5)
+
+    def test_external_asset_target_height_correction(self):
+        """外部资产指定 height_cm 时：XZ 长边由 target_long_cm 决定，Y 向按标定高度校正。"""
+        from tabletop_pipeline.asset_norm import normalize_asset
+        obj_text = (
+            "o prop\nv 0 0 0\nv 0 4 0\nv 3 0 0\nv 3 4 0\n"
+            "f 1 2 3\nf 2 4 3\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "prop.obj"
+            src.write_text(obj_text, encoding="utf-8")
+            info = normalize_asset(src, Path(td) / "out", "prop", target_long_cm=10.0,
+                                   up_axis="Y", target_height_cm=15.0)
+            self.assertAlmostEqual(float(info["height_cm"]), 15.0, places=4)
+            self.assertAlmostEqual(float(info["size_cm"][0]), 10.0, places=4)
+            ys = []
+            for ln in (Path(td) / "out" / info["obj_file"]).read_text(encoding="utf-8").splitlines():
+                if ln.startswith("v "):
+                    ys.append(float(ln.split()[2]) * 10.0)
+            self.assertAlmostEqual(max(ys) - min(ys), 15.0, places=4)
 
     def test_up_axis_z_maps_plus_z_to_plus_y(self):
         """Z-up 资产转换：旧 +Z 应映射到新 +Y（不再上下颠倒），且绕序保持右手系。"""
