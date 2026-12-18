@@ -193,6 +193,9 @@ def _vertex_normals(Vw: np.ndarray, F: np.ndarray) -> np.ndarray:
     return N / np.where(ln < 1e-12, 1.0, ln)
 
 
+_BUMP_RMS_FLOOR = 0.04
+
+
 def _texture_bump_gradients(tex_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """由贴图亮度生成归一化高度场梯度 (dh/du, dh/dv)，供切空间 Bump Mapping 使用。
 
@@ -200,6 +203,11 @@ def _texture_bump_gradients(tex_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray
     将纹理亮度视为高度场，先做轻微高斯平滑抑制像素噪声，再用中心差分 Sobel
     求纹理空间梯度；按 RMS 归一到单位典型幅值并限幅，避免文字/UI 硬边产生过强凹凸。
     OBJ 的 v 轴向上而图像行号向下，因此 dh/dv 取行方向梯度的相反数。
+
+    归一化分母设下限 ``_BUMP_RMS_FLOOR`` 并按 ``(rms/floor)^3`` 衰减置信度：实拍裁图/
+    纯色烤漆贴图本身非常平滑（梯度 RMS 通常只有 0.002~0.01），若直接除以极小 RMS
+    会把孤立像素噪点、压缩块和抗锯齿毛边放大成强烈凹凸（预览上表现为白色闪点/颗粒）。
+    平滑贴图保持近零凹凸，只有纹理本身有丰富高频细节时才达到单位幅值。
     """
     gray = cv2.cvtColor(tex_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     gray = cv2.GaussianBlur(gray, (0, 0), 1.0)
@@ -207,8 +215,11 @@ def _texture_bump_gradients(tex_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8.0
     gu = gx
     gv = -gy
-    rms = float(np.sqrt(np.mean(gu * gu + gv * gv))) + 1e-6
-    inv = 1.0 / rms
+    rms = float(np.sqrt(np.mean(gu * gu + gv * gv)))
+    # 置信度：梯度能量远低于下限的平滑贴图按 (rms/floor)^3 衰减到近零，
+    # 避免孤立高光/压缩噪点被归一化放大；细节丰富的贴图保持满幅细节凹凸。
+    conf = min(1.0, rms / _BUMP_RMS_FLOOR) ** 3
+    inv = conf / max(rms, _BUMP_RMS_FLOOR)
     return (np.clip(gu * inv, -2.0, 2.0).astype(np.float32),
             np.clip(gv * inv, -2.0, 2.0).astype(np.float32))
 

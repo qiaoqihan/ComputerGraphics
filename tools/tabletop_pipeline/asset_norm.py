@@ -21,11 +21,28 @@ from .io_utils import ensure_dir, imwrite_unicode
 from .obj_writer import write_mtl, write_obj, write_obj_corner_uvs
 from .textures import mean_rgb_bgr01
 
+# 把源资产「朝上轴」旋转到管线统一的 +Y 朝上（右手旋转，det=+1）。
+# 例如 Z-up 资产 (x, y, z) -> (x, z, -y)：原 +Z 映射到 +Y，原 +Y 映射到 -Z。
+# 注意旧实现 [[1,0,0],[0,0,-1],[0,1,0]] 把原 +Z 映到了 -Y（上下颠倒），仅适用于 -Z 朝上的资产。
+_Z_TO_Y = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+_NEG_Z_TO_Y = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+_X_TO_Y = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+_NEG_X_TO_Y = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
 UP_AXIS_MATRICES = {
     "Y": np.eye(3),
-    "Z": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]),   # 需上方为 +Z -> 旋转到 +Y
-    "Z-UP": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]),
+    "Z": _Z_TO_Y,
+    "Z-UP": _Z_TO_Y,
+    "-Z": _NEG_Z_TO_Y,
+    "NEG_Z": _NEG_Z_TO_Y,
+    "X": _X_TO_Y,
+    "-X": _NEG_X_TO_Y,
+    "-Y": np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]),
 }
+
+# 超过该面数且带可保留顶点 UV 的外部网格直接走保 UV 顶点聚类：
+# 首先百万面级 QEM 耗时数分钟，其次多 UV 岛（UV 接缝顶点未焊合）常让 QEM 退化，
+# 最后仍会落到聚类兜底；直接聚类既保留 UV 又避免无意义的长时间等待。
+UV_CLUSTER_DIRECT_FACE_THRESHOLD = 300_000
 
 
 def enumerate_y_up_rotations() -> list[np.ndarray]:
@@ -165,6 +182,27 @@ def load_mesh_any(path: str | Path):
     if not isinstance(mesh, trimesh.Trimesh):
         raise ValueError(f"无法解析为三角网格: {p}")
     return mesh
+
+
+def _load_obj_vertices_only(path: str | Path) -> np.ndarray:
+    """快速扫描 OBJ 的 ``v`` 行，仅返回顶点数组（供尺寸/朝上轴预检）。
+
+    避免为读取包围盒而对百万面 OBJ 做完整 trimesh 解析（面/法线/UV/材质）；
+    兼容前导空白、科学计数法与额外的 w 分量。
+    """
+    verts: list[tuple[float, float, float]] = []
+    with open(path, "rb") as f:
+        for line in f:
+            if line.startswith(b"v "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    try:
+                        verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                    except ValueError:
+                        continue
+    if not verts:
+        raise ValueError(f"OBJ 中没有顶点: {path}")
+    return np.asarray(verts, dtype=np.float64)
 
 
 def _closest_point_on_tris(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray):
@@ -550,35 +588,37 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
         can_preserve_uv = has_vertex_uv and (not allow_texture_drop_on_decimate)
         can_decimate = (not has_uv) or allow_texture_drop_on_decimate or can_preserve_uv
         if can_preserve_uv:
-            # 带贴图资产：先做 QEM 减面；若输出面数远超目标或表面偏差过大，说明
-            # UV 接缝岛屿阻碍了有效减面，再改用保 UV 的顶点聚类兜底。
+            # 带贴图资产：中小网格先做 QEM 减面；若输出面数远超目标、焊合后边界边比例
+            # 显著上升（UV 接缝被切裂）或表面偏差过大，改用保 UV 的顶点聚类兜底。
+            # 超大网格（> UV_CLUSTER_DIRECT_FACE_THRESHOLD）直接聚类，跳过耗时数分钟的 QEM。
             diag_raw = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) or 1.0
-            used_cluster = False
+            used_cluster = bool(len(F) > int(UV_CLUSTER_DIRECT_FACE_THRESHOLD))
             try:
-                tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
-                dec = tmp.simplify_quadric_decimation(face_count=int(max_faces))
-                V_new = np.asarray(dec.vertices, dtype=np.float64)
-                F_new = np.asarray(dec.faces, dtype=np.int64)
-                if len(F_new) > int(max_faces) * 1.35:
-                    used_cluster = True
-                elif _welded_connectivity_stats(V_new, F_new)["boundary_ratio"] > 0.05:
-                    # QEM 沿 UV 接缝岛屿切出真实裂缝：焊合后的边界边比例显著上升
-                    src_stat = _welded_connectivity_stats(V, F)
-                    dst_stat = _welded_connectivity_stats(V_new, F_new)
-                    if (dst_stat["boundary_edges"] > max(50, 2 * src_stat["boundary_edges"] + 20)
-                            and dst_stat["boundary_ratio"]
-                            > max(0.05, 2.5 * src_stat["boundary_ratio"] + 0.01)):
-                        used_cluster = True
                 if not used_cluster:
-                    UV_new, max_dev = transfer_uv_barycentric(V, F, UV, V_new)
-                    if max_dev > 0.02 * diag_raw:
+                    tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
+                    dec = tmp.simplify_quadric_decimation(face_count=int(max_faces))
+                    V_new = np.asarray(dec.vertices, dtype=np.float64)
+                    F_new = np.asarray(dec.faces, dtype=np.int64)
+                    if len(F_new) > int(max_faces) * 1.35:
                         used_cluster = True
-                    else:
-                        V, F, UV = V_new, F_new, UV_new
-                        out_faces = int(len(F))
-                        warnings.append(
-                            f"保 UV 减面 {orig_faces} -> {out_faces}"
-                            f"（UV 重心坐标重投影，最大表面偏差 {max_dev:.4g} 模型单位）")
+                    elif _welded_connectivity_stats(V_new, F_new)["boundary_ratio"] > 0.05:
+                        # QEM 沿 UV 接缝岛屿切出真实裂缝：焊合后的边界边比例显著上升
+                        src_stat = _welded_connectivity_stats(V, F)
+                        dst_stat = _welded_connectivity_stats(V_new, F_new)
+                        if (dst_stat["boundary_edges"] > max(50, 2 * src_stat["boundary_edges"] + 20)
+                                and dst_stat["boundary_ratio"]
+                                > max(0.05, 2.5 * src_stat["boundary_ratio"] + 0.01)):
+                            used_cluster = True
+                    if not used_cluster:
+                        UV_new, max_dev = transfer_uv_barycentric(V, F, UV, V_new)
+                        if max_dev > 0.02 * diag_raw:
+                            used_cluster = True
+                        else:
+                            V, F, UV = V_new, F_new, UV_new
+                            out_faces = int(len(F))
+                            warnings.append(
+                                f"保 UV 减面 {orig_faces} -> {out_faces}"
+                                f"（UV 重心坐标重投影，最大表面偏差 {max_dev:.4g} 模型单位）")
             except Exception as e:  # pragma: no cover
                 warnings.append(f"保 UV 减面（QEM 重心重投影失败，转顶点聚类）: {e}")
                 used_cluster = True
@@ -680,8 +720,14 @@ def inspect_asset_dims(src_path: str | Path, up_axis: str = "Y",
                        yaw_offset_deg: float = 0.0,
                        target_extents_cm: tuple[float, float, float] | None = None) -> dict[str, Any]:
     """不落盘，读取外部资产归一化后的尺寸比例（供布局阶段估算高度/占用）。"""
-    mesh = load_mesh_any(src_path)
-    V = np.asarray(mesh.vertices, dtype=np.float64)
+    p = Path(src_path)
+    if not p.exists():
+        raise FileNotFoundError(f"外部资产不存在: {p}")
+    if p.suffix.lower() == ".obj":
+        V = _load_obj_vertices_only(p)
+    else:
+        mesh = load_mesh_any(p)
+        V = np.asarray(mesh.vertices, dtype=np.float64)
     key = (up_axis or "Y").upper()
     axis_alignment: dict[str, Any] | None = None
     if key == "AUTO":

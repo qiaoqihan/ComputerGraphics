@@ -1158,6 +1158,12 @@ class TestAssetAndValidate(unittest.TestCase):
         gu_f, gv_f = _texture_bump_gradients(flat)
         self.assertTrue(np.allclose(gu_f, 0.0))
         self.assertTrue(np.allclose(gv_f, 0.0))
+        # 平滑贴图上的孤立噪点不应被归一化成强烈凹凸
+        sparse = np.full((64, 64, 3), 128, dtype=np.uint8)
+        sparse[30:32, 30:32] = 250
+        gu_s, gv_s = _texture_bump_gradients(sparse)
+        self.assertLess(float(np.abs(gu_s).max()), 0.1)
+        self.assertLess(float(np.abs(gv_s).max()), 0.1)
 
     def test_preview_fresnel_environment_spec(self):
         """Schlick Fresnel 环境高光：掠射角反射强于正入射，朝上反射亮于朝下。"""
@@ -2137,6 +2143,59 @@ class TestReviewOptimizations(unittest.TestCase):
             # 首顶点对应的 vt 也保持一致（源 vt0 = (0,0)）
             self.assertAlmostEqual(vt_v[0], 0.0, places=5)
 
+    def test_up_axis_z_maps_plus_z_to_plus_y(self):
+        """Z-up 资产转换：旧 +Z 应映射到新 +Y（不再上下颠倒），且绕序保持右手系。"""
+        from tabletop_pipeline.asset_norm import UP_AXIS_MATRICES, inspect_asset_dims, normalize_asset
+        for key, M in UP_AXIS_MATRICES.items():
+            self.assertAlmostEqual(float(np.linalg.det(M)), 1.0, places=6, msg=key)
+        Mz = UP_AXIS_MATRICES["Z"]
+        self.assertTrue(np.allclose(Mz @ np.array([0.0, 0.0, 1.0]), [0.0, 1.0, 0.0]))
+        # 2(x) × 1(y) × 3(z) 的 Z-up 长方体（v 向上）：转完应为 X=2、Y=3、Z=1
+        obj_text = (
+            "o box\nv 0 0 0\nv 2 0 0\nv 2 1 0\nv 0 1 0\n"
+            "v 0 0 3\nv 2 0 3\nv 2 1 3\nv 0 1 3\n"
+            "f 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "box.obj"
+            src.write_text(obj_text, encoding="utf-8")
+            dims = inspect_asset_dims(src, up_axis="Z")
+            from tabletop_pipeline.asset_norm import _load_obj_vertices_only
+            self.assertEqual(_load_obj_vertices_only(src).shape, (8, 3))
+            self.assertAlmostEqual(dims["aspect_height_over_long"], 1.5, places=4)
+            self.assertAlmostEqual(dims["aspect_x_over_z"], 2.0, places=4)
+            info = normalize_asset(src, Path(td) / "out", "box", target_long_cm=10.0,
+                                   up_axis="Z", max_faces=0)
+            self.assertAlmostEqual(info["size_cm"][0], 10.0, places=2)
+            self.assertAlmostEqual(info["size_cm"][1], 15.0, places=2)
+            self.assertAlmostEqual(info["size_cm"][2], 5.0, places=2)
+            # 导出后底面 y=0、最高点 y=1.5 单位（10cm/单位）
+            ys = [float(ln.split()[2]) for ln in (Path(td) / "out" / info["obj_file"])
+                  .read_text(encoding="utf-8").splitlines() if ln.startswith("v ")]
+            self.assertAlmostEqual(min(ys), 0.0, places=5)
+            self.assertAlmostEqual(max(ys), 1.5, places=4)
+
+    def test_large_textured_mesh_skips_qem_direct_cluster(self):
+        """超过阈值且带 UV 的网格应直接走保 UV 顶点聚类，并写出逐角点 vt。"""
+        import tempfile as _tf
+        from unittest import mock
+        from tabletop_pipeline import asset_norm
+        # 用带贴图的小网格 + 把阈值临时降到 0 验证直通分支
+        with _tf.TemporaryDirectory() as td:
+            src = Path(td) / "quad.obj"
+            src.write_text(
+                "o quad\nv 0 0 0\nv 2 0 0\nv 2 1 0\nv 0 1 0\n"
+                "vt 0 0\nvt 0 1\nvt 1 0\nvt 1 1\n"
+                "f 1/1 2/2 3/3\nf 1/1 3/3 4/4\n", encoding="utf-8")
+            with mock.patch.object(asset_norm, "UV_CLUSTER_DIRECT_FACE_THRESHOLD", 0):
+                info = asset_norm.normalize_asset(src, Path(td) / "out", "quad",
+                                                  target_long_cm=10.0, up_axis="Y",
+                                                  max_faces=1)
+            self.assertTrue(any("顶点聚类兜底" in w for w in info["warnings"]))
+            out = (Path(td) / "out" / info["obj_file"]).read_text(encoding="utf-8")
+            self.assertIn("vt ", out)
+            self.assertTrue(any("/" in ln for ln in out.splitlines() if ln.startswith("f ")))
+
     def test_camera_degenerate_returns_invalid(self):
         import cv2
         from tabletop_pipeline.camera import solve_camera_pose
@@ -2251,6 +2310,28 @@ class TestMissingAssetProceduralAndColor(unittest.TestCase):
         kd = np.asarray(res["kd"], dtype=np.float64)
         self.assertLess(float(kd.mean()), 0.30)
         self.assertGreater(len(res["mesh"].faces), 100)
+
+    def test_earphone_case_procedural_and_template(self):
+        from tabletop_pipeline.procedural import build_object, infer_shape, make_earphone_case_texture, DEFAULT_HEIGHTS_CM
+        from tabletop_pipeline.silhouette_fit import template_polygon
+        from tabletop_pipeline.layout import _procedural_dims_and_height
+        img = np.zeros((256, 256, 3), dtype=np.float32)
+        img[:, :] = (0.94, 0.94, 0.93)
+        yy, xx = np.mgrid[0:256, 0:256]
+        m = ((xx - 128) / 96.0) ** 2 + ((yy - 128) / 78.0) ** 2 <= 1.0
+        img[m] = (0.11, 0.14, 0.19)  # 深蓝灰亮面耳机盒
+        res = build_object("earphone_case", {"width": 6.6, "depth": 5.0, "height": 2.6},
+                           textures={"top": img})
+        self.assertLess(float(np.asarray(res["kd"]).mean()), 0.35)
+        self.assertGreater(len(res["mesh"].faces), 100)
+        self.assertEqual(infer_shape("耳机充电盒"), "earphone_case")
+        self.assertEqual(infer_shape("earphones"), "earphone_case")
+        self.assertEqual(infer_shape("mouse"), "mouse")
+        self.assertIsNotNone(template_polygon("earphone_case", 6.6, 5.0))
+        self.assertGreaterEqual(float(np.asarray(make_earphone_case_texture((0.17, 0.19, 0.23))).std()), 0.0)
+        h, d_ = _procedural_dims_and_height({"label": "耳机充电盒", "shape": "earphone_case"}, 6.6, 5.0)
+        self.assertAlmostEqual(h, DEFAULT_HEIGHTS_CM["earphone_case"], places=4)
+        self.assertAlmostEqual(d_["depth"], 5.0, places=4)
 
     def test_layout_dims_and_poly_collision_for_new_shapes(self):
         from tabletop_pipeline.layout import _procedural_dims_and_height, _procedural_footprint_hull

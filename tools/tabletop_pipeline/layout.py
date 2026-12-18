@@ -49,6 +49,8 @@ LABEL_ALIASES: dict[str, list[str]] = {
     "书本": ["book"],
     "教材": ["book"],
     "鼠标": ["mouse"],
+    "耳机盒": ["earphone_case", "earphones", "earbud_case"],
+    "耳机充电盒": ["earphone_case", "earphones", "earbud_case"],
     "眼镜盒": ["glasses_case", "glasses case", "case", "pen_case"],
     "眼镜包": ["glasses_case", "eyeglass case"],
     "笔袋": ["pencil_case", "glasses_case"],
@@ -152,11 +154,13 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
             thickness if thickness is not None else max(0.8, min(1.5, d_fp))))
         dims.update({"height": h, "depth": h, "radius": 0.5 * h})
         return h, dims
-    if shape in ("box", "book", "phone", "tissue_box", "mouse"):
+    if shape in ("box", "book", "phone", "tissue_box", "mouse", "earphone_case"):
         h = height if height is not None else (
             thickness if thickness is not None else DEFAULT_HEIGHTS_CM.get(label, DEFAULT_HEIGHTS_CM["default"]))
         if label and label in DEFAULT_HEIGHTS_CM and height is None and thickness is None:
             h = DEFAULT_HEIGHTS_CM[label]
+        if shape == "earphone_case" and height is None and thickness is None:
+            h = DEFAULT_HEIGHTS_CM["earphone_case"]
         if shape == "mouse":
             if height is None and thickness is None:
                 h = DEFAULT_HEIGHTS_CM["mouse"]
@@ -638,7 +642,7 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 sw = max(0.55 * panel_h, min(2.8 * panel_h, panel_h * aspect))
             collision_w = max(2.0, min(fp.width * 0.90, 0.56 * sw))
             collision_d = max(2.0, min(fp.depth * 0.88, 0.46 * sw))
-        elif not external and shape in ("banana", "mouse", "ellipsoid", "glasses_case", "pen",
+        elif not external and shape in ("banana", "mouse", "earphone_case", "ellipsoid", "glasses_case", "pen",
                                         "laptop_closed"):
             hull = _procedural_footprint_hull(shape, proc_dims, obj, fp.width, fp.depth, height_cm)
             if hull is not None:

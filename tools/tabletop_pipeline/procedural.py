@@ -555,6 +555,23 @@ def make_phone_side_texture(rgb01: tuple[float, float, float],
     return img
 
 
+def make_earphone_case_texture(rgb01: tuple[float, float, float], size: tuple[int, int] = (512, 512)) -> np.ndarray:
+    """默认无线耳机充电盒顶面纹理：光滑深色烤漆渐变 + 中缝线 + 中心微亮品牌位。"""
+    w, h = size
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx / max(w - 1, 1) - 0.5) * 2.0
+    ny = (yy / max(h - 1, 1) - 0.5) * 2.0
+    base = np.array(_solid_bgr(rgb01), dtype=np.float32)
+    # 圆顶受光：左上略亮、右下略暗，平滑无噪声
+    shade = 1.10 - 0.16 * (nx * 0.4 + ny * 0.6) - 0.10 * np.clip(nx * nx + ny * ny, 0.0, 1.0)
+    img = np.clip(base[None, None, :] * shade[:, :, None], 0, 255).astype(np.float32)
+    # 充电盒上下壳压合缝（椭圆弧，偏下方）
+    seam = (((nx) / 0.86) ** 2 + ((ny - 0.18) / 0.92) ** 2 - 1.0)
+    seam_line = np.exp(-(seam / 0.025) ** 2).astype(np.float32)
+    img *= (1.0 - 0.32 * seam_line[..., None])
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
 def make_mouse_texture(size: tuple[int, int] = (512, 512)) -> np.ndarray:
     """默认鼠标顶面纹理（俯视）：磨砂灰外壳 + 左右键分缝 + 滚轮槽 + 掌心高光。"""
     w, h = size
@@ -1026,6 +1043,79 @@ def add_mouse(mesh: ProcMesh, width: float, depth: float, height: float,
         wheel_uv = (0.75, 0.5, 0.75, 0.5)
         add_cylinder_between(mesh, (-wheel_len / 2.0, y_w, zw), (wheel_len / 2.0, y_w, zw),
                              radius=wheel_r, segments=18, uv_rect=wheel_uv)
+
+
+def add_earphone_case(mesh: ProcMesh, width: float, depth: float, height: float,
+                      segments: int = 48, rings: int = 14,
+                      uv_rect: tuple[float, float, float, float] | None = None,
+                      exponent: float = 2.25) -> None:
+    """无线耳机充电盒（鹅卵石造型）：对称超椭圆平面轮廓 + 扁圆顶，无滚轮/按键凸起。
+
+    底部 y=0，长轴沿 X；顶面 UV 与俯拍裁图对齐（TL=(-x,-z)），与 mouse 的 UV 约定一致。
+    与鼠标的关键区别：前后对称（没有前低后高的掌托斜坡），轮廓更接近椭圆（指数 2.25），
+    整体为亮面烤漆外壳，配合高 Ns/高 Ks 材质产生真实镜面高光。
+    """
+    a = float(width) / 2.0
+    b = float(depth) / 2.0
+    h = float(height)
+    n_exp = float(exponent)
+
+    def uv_of(x: float, z: float) -> tuple[float, float]:
+        if uv_rect is None:
+            return (0.0, 0.0)
+        u0, v0, u1, v1 = uv_rect
+        return (u0 + (x + a) / (2.0 * a) * (u1 - u0),
+                v0 + (z + b) / (2.0 * b) * (v1 - v0))
+
+    def boundary(th: float) -> tuple[float, float]:
+        c, s = math.cos(th), math.sin(th)
+        bx = a * math.copysign(abs(c) ** (2.0 / n_exp), c)
+        bz = b * math.copysign(abs(s) ** (2.0 / n_exp), s)
+        return bx, bz
+
+    def surf_y(r: float) -> float:
+        # 略饱满的圆顶（指数 0.55 比抛物线更接近注塑外壳的椭圆截面）
+        return h * max(0.0, 1.0 - r * r) ** 0.55
+
+    top_center = mesh.add_vertex((0.0, h, 0.0), uv_of(0.0, 0.0))
+    prev_ring: list[int] | None = None
+    for ri in range(1, rings + 1):
+        r = ri / float(rings)
+        row: list[int] = []
+        for si in range(segments):
+            th = 2.0 * math.pi * si / segments
+            bx, bz = boundary(th)
+            x, z = r * bx, r * bz
+            row.append(mesh.add_vertex((x, surf_y(r), z), uv_of(x, z)))
+        if prev_ring is None:
+            for si in range(segments):
+                j = (si + 1) % segments
+                mesh.faces.append((top_center, row[j], row[si]))
+        else:
+            for si in range(segments):
+                j = (si + 1) % segments
+                p0, p1 = prev_ring[si], prev_ring[j]
+                p2, p3 = row[j], row[si]
+                mesh.faces.append((p0, p1, p2))
+                mesh.faces.append((p0, p2, p3))
+        prev_ring = row
+
+    # 底面（独立顶点，平面 y=0，法线 -Y）；侧壁由最近一圈顶面顶点与底面缝合
+    bot_center = mesh.add_vertex((0.0, 0.0, 0.0), uv_of(0.0, 0.0))
+    bot_ring: list[int] = []
+    for si in range(segments):
+        th = 2.0 * math.pi * si / segments
+        bx, bz = boundary(th)
+        bot_ring.append(mesh.add_vertex((bx, 0.0, bz), uv_of(bx, bz)))
+    for si in range(segments):
+        j = (si + 1) % segments
+        mesh.faces.append((bot_center, bot_ring[si], bot_ring[j]))
+    if prev_ring is not None:
+        for si in range(segments):
+            j = (si + 1) % segments
+            # 外法向：最外圈顶面点 -> 底面点 的侧带，绕序保持与顶面一致
+            mesh.faces.append((prev_ring[si], bot_ring[si], bot_ring[j]))
+            mesh.faces.append((prev_ring[si], bot_ring[j], prev_ring[j]))
 
 
 def _rounded_rect_outline(half_w: float, half_d: float, corner_radius: float,
@@ -2403,6 +2493,33 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
                 "kd": style.get("color", base_rgb),
                 "ks": float(style.get("ks", 0.38)), "ns": float(style.get("ns", 60.0))}
 
+    # ---------------- earphone_case ----------------
+    if shape in ("earphone_case", "earphones", "earbud_case"):
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        photo_top = top_img is not None
+        forced_rgb = style.get("color")
+        default_rgb = tuple(float(c) for c in DEFAULT_COLORS_RGB["earphone_case"])
+        if forced_rgb is not None:
+            shell_rgb = tuple(float(c) for c in forced_rgb)
+        else:
+            # 亮面深色充电盒裁图：跳过白色桌面/高光簇，仅取深色外壳色
+            shell_rgb = _auto_color_from_photo(top_img, default_rgb, lum_range=(0.04, 0.35), k=4)
+        if photo_top:
+            tool_tex = _ellipse_mask_top_texture(top_img, shell_rgb)
+        else:
+            tool_tex = make_earphone_case_texture(shell_rgb)
+        side_rgb = tuple(c * 0.66 for c in shell_rgb)
+        atlas = Atlas(1024, 512, bg_bgr=(128, 128, 128))
+        top_rect = atlas.place(tool_tex, (0, 0, 512, 512))
+        atlas.solid(side_rgb, (512, 0, 1024, 512))
+        mesh = ProcMesh()
+        add_earphone_case(mesh, w, d, h, segments=int(style.get("segments", 48)),
+                          rings=int(style.get("rings", 14)), uv_rect=top_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", shell_rgb),
+                "ks": float(style.get("ks", 0.52)), "ns": float(style.get("ns", 120.0))}
+
     # ---------------- mouse ----------------
     if shape == "mouse":
         w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
@@ -2588,7 +2705,7 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
 DEFAULT_HEIGHTS_CM: dict[str, float] = {
     "laptop": 2.0, "laptop_closed": 2.4, "book": 2.0, "phone": 0.8, "tissue_box": 9.0,
     "drawer_box": 13.0,
-    "mug": 9.5, "cup": 9.5, "mouse": 3.5, "keyboard": 1.8, "monitor": 32.0,
+    "mug": 9.5, "cup": 9.5, "mouse": 3.5, "earphone_case": 2.6, "keyboard": 1.8, "monitor": 32.0,
     "bottle": 22.0, "bowl": 5.0, "apple": 7.5, "orange": 7.5, "banana": 3.5,
     "clock": 12.0, "vase": 16.0, "plant": 18.0, "toy": 10.0,
     "glasses_case": 4.0, "pen": 1.1,
@@ -2599,7 +2716,7 @@ DEFAULT_COLORS_RGB: dict[str, tuple[float, float, float]] = {
     "laptop": (0.26, 0.27, 0.29), "laptop_closed": (0.17, 0.18, 0.20),
     "book": (0.62, 0.28, 0.22), "phone": (0.10, 0.11, 0.14),
     "tissue_box": (0.86, 0.86, 0.84), "drawer_box": (0.74, 0.34, 0.17), "mug": (0.80, 0.80, 0.82), "cup": (0.80, 0.80, 0.82),
-    "mouse": (0.24, 0.24, 0.27), "keyboard": (0.22, 0.22, 0.24), "monitor": (0.14, 0.14, 0.16),
+    "mouse": (0.24, 0.24, 0.27), "earphone_case": (0.17, 0.19, 0.23), "keyboard": (0.22, 0.22, 0.24), "monitor": (0.14, 0.14, 0.16),
     "bottle": (0.55, 0.70, 0.82),
     "bowl": (0.85, 0.85, 0.88), "apple": (0.78, 0.18, 0.16), "orange": (0.90, 0.52, 0.12),
     "banana": (0.92, 0.84, 0.25), "clock": (0.30, 0.30, 0.33), "vase": (0.55, 0.62, 0.72),
@@ -2639,6 +2756,8 @@ def infer_shape(label: str, explicit_shape: str | None = None) -> str:
         return "drawer_box"
     if "book" in lb or "书" in lb:
         return "book"
+    if "earphone" in lb or "earbud" in lb or "耳机" in lb or "充电盒" in lb:
+        return "earphone_case"
     if "phone" in lb or "手机" in lb:
         return "phone"
     if "mug" in lb or "cup" in lb or "杯" in lb:

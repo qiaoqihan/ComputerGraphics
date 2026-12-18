@@ -24,7 +24,7 @@ import numpy as np
 
 from .geometry import OrientedFootprint, norm_angle_90, wrap_angle_deg
 
-SUPPORTED_SHAPES = ("mouse", "ellipse", "ellipsoid")
+SUPPORTED_SHAPES = ("mouse", "earphone_case", "ellipse", "ellipsoid")
 
 
 def superellipse_polygon(width: float, depth: float, exponent: float = 2.6, n: int = 72) -> np.ndarray:
@@ -49,6 +49,8 @@ def template_polygon(shape: str, width: float, depth: float) -> np.ndarray | Non
     """返回程序化形状在局部 XZ 平面的俯视轮廓；不支持则返回 None。"""
     if shape == "mouse":
         return superellipse_polygon(width, depth, exponent=2.6)
+    if shape == "earphone_case":
+        return superellipse_polygon(width, depth, exponent=2.25)
     if shape in ("ellipse", "ellipsoid"):
         return ellipse_polygon(width, depth)
     return None
