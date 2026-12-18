@@ -43,10 +43,20 @@ LABEL_ALIASES: dict[str, list[str]] = {
     "笔记本": ["laptop", "笔记本电脑"],
     "笔记本电脑": ["laptop", "notebook_pc"],
     "电脑": ["laptop"],
+    "合盖笔记本": ["laptop_closed", "closed_laptop"],
+    "闭合笔记本": ["laptop_closed", "closed_laptop"],
     "书": ["book", "books"],
     "书本": ["book"],
     "教材": ["book"],
     "鼠标": ["mouse"],
+    "眼镜盒": ["glasses_case", "glasses case", "case", "pen_case"],
+    "眼镜包": ["glasses_case", "eyeglass case"],
+    "笔袋": ["pencil_case", "glasses_case"],
+    "笔": ["pen"],
+    "钢笔": ["pen"],
+    "签字笔": ["pen"],
+    "圆珠笔": ["pen"],
+    "中性笔": ["pen"],
     "纸巾盒": ["tissue_box", "tissue", "tissuebox", "box"],
     "抽纸": ["tissue_box", "tissue"],
     "耳机": ["headphones", "headphone", "earphone", "earphones"],
@@ -124,13 +134,38 @@ def _procedural_dims_and_height(obj: dict[str, Any], width: float, depth: float)
         dims.update({"base_thickness": bt, "screen_height": sh, "screen_tilt_deg": tilt,
                      "height": float(height if height is not None else bt + sh * math.cos(math.radians(tilt)))})
         return dims["height"], dims
+    if shape == "laptop_closed":
+        h = float(height if height is not None else (
+            thickness if thickness is not None else DEFAULT_HEIGHTS_CM.get(shape, 2.4)))
+        dims["height"] = h
+        if obj.get("base_thickness_cm") is not None:
+            dims["base_thickness"] = float(obj["base_thickness_cm"])
+        return h, dims
+    if shape == "glasses_case":
+        h = float(height if height is not None else (
+            thickness if thickness is not None else DEFAULT_HEIGHTS_CM.get(shape, 4.0)))
+        dims["height"] = h
+        return h, dims
+    if shape == "pen":
+        d_fp = float(min(width, depth))
+        h = float(height if height is not None else (
+            thickness if thickness is not None else max(0.8, min(1.5, d_fp))))
+        dims.update({"height": h, "depth": h, "radius": 0.5 * h})
+        return h, dims
     if shape in ("box", "book", "phone", "tissue_box", "mouse"):
         h = height if height is not None else (
             thickness if thickness is not None else DEFAULT_HEIGHTS_CM.get(label, DEFAULT_HEIGHTS_CM["default"]))
         if label and label in DEFAULT_HEIGHTS_CM and height is None and thickness is None:
             h = DEFAULT_HEIGHTS_CM[label]
-        if shape == "mouse" and height is None and thickness is None:
-            h = DEFAULT_HEIGHTS_CM["mouse"]
+        if shape == "mouse":
+            if height is None and thickness is None:
+                h = DEFAULT_HEIGHTS_CM["mouse"]
+            wv = obj.get("wheel")
+            if wv is not None:
+                if isinstance(wv, str):
+                    dims["wheel"] = 0.0 if wv.strip().lower() in ("0", "false", "no", "off") else 1.0
+                else:
+                    dims["wheel"] = 1.0 if bool(wv) else 0.0
         dims["height"] = float(h)
         return float(h), dims
     if shape == "monitor":
@@ -603,7 +638,8 @@ def solve_layout(spec: dict[str, Any], detections: list[dict[str, Any]],
                 sw = max(0.55 * panel_h, min(2.8 * panel_h, panel_h * aspect))
             collision_w = max(2.0, min(fp.width * 0.90, 0.56 * sw))
             collision_d = max(2.0, min(fp.depth * 0.88, 0.46 * sw))
-        elif not external and shape in ("banana", "mouse", "ellipsoid"):
+        elif not external and shape in ("banana", "mouse", "ellipsoid", "glasses_case", "pen",
+                                        "laptop_closed"):
             hull = _procedural_footprint_hull(shape, proc_dims, obj, fp.width, fp.depth, height_cm)
             if hull is not None:
                 collision_shape = "poly"

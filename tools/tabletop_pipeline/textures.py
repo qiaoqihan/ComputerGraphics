@@ -156,7 +156,8 @@ def crop_oriented_top_texture(rect_bgr: np.ndarray, footprint: OrientedFootprint
                               out_path: str | Path | None = None,
                               mask_polygon_world: np.ndarray | list | None = None,
                               mask_inpaint: bool = True,
-                              clean_table_bg: bool = True) -> np.ndarray:
+                              clean_table_bg: bool = True,
+                              occluder_polygons_world: list | None = None) -> np.ndarray:
     """从校正后的俯视图裁出物体的顶面纹理（按 footprint 的朝向旋转）。
 
     局部矩形角点顺序 (-x,-z),(-x,+z),(+x,+z),(+x,-z) 分别对应纹理图像的
@@ -225,6 +226,27 @@ def crop_oriented_top_texture(rect_bgr: np.ndarray, footprint: OrientedFootprint
             # 兜底：若外圈本身就是均匀纯色背景则保守清理
             out, _border_cleaned = clean_uniform_border_background(out)
 
+    # 被上方堆叠物体遮挡的区域（例如放在合盖笔记本顶盖上的两支笔）用周围表面修补，
+    # 避免底物体顶面贴图重复保留遮挡物影像（遮挡物会作为独立 3D 物体重新摆在上方）
+    if occluder_polygons_world:
+        occ = np.zeros((h, w), dtype=np.uint8)
+        for poly in occluder_polygons_world:
+            if poly is None:
+                continue
+            mw = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+            if len(mw) < 3:
+                continue
+            rect_mask = np.zeros(rect_bgr.shape[:2], dtype=np.uint8)
+            poly_px = table_plane_to_rectified_pixel(mw, table_cm, px_per_cm)
+            cv2.fillPoly(rect_mask, [np.round(poly_px).astype(np.int32)], 255)
+            mo = cv2.warpPerspective(rect_mask, M, (w, h), flags=cv2.INTER_NEAREST,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            occ = cv2.bitwise_or(occ, mo)
+        cov = float((occ > 127).mean())
+        if 0.0 < cov < 0.65:
+            occ = cv2.dilate(occ, np.ones((5, 5), np.uint8), iterations=1)
+            out = cv2.inpaint(out, occ, 7, cv2.INPAINT_TELEA)
+
     if out_path is not None:
         imwrite_unicode(out_path, out)
     return out
@@ -267,6 +289,70 @@ def mean_rgb_bgr01(img_bgr: np.ndarray) -> tuple[float, float, float]:
     return float(r), float(g), float(b)
 
 
+def extract_palette_bgr01(img_bgr: np.ndarray, k: int = 3, max_side: int = 96,
+                          trim_border: float = 0.06
+                          ) -> list[tuple[tuple[float, float, float], float]]:
+    """从图片提取主色板（Lab 空间 k-means，按像素占比降序）。
+
+    参考基于 Lab 感知均匀色彩空间的调色板提取做法：先缩到小尺寸并裁去四周少量
+    边缘（减少裁图边角带入的背景/阴影），转 LAB 后做确定性 k-means，再把聚类中心
+    转回 RGB [0,1]。返回 [(rgb01, weight), ...]，weight 为簇像素占比；输入无效时返回 []。
+    """
+    if img_bgr is None:
+        return []
+    arr = np.asarray(img_bgr)
+    if arr.ndim == 2:
+        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        return []
+    arr = np.ascontiguousarray(arr[..., :3])
+    # 统一到 uint8 BGR（同时兼容 [0,1] float 与 [0,255] uint8 两种输入约定）
+    if arr.dtype.kind == "f":
+        arr = (np.clip(arr, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    elif arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    h, w = arr.shape[:2]
+    t = max(0.0, min(0.25, float(trim_border)))
+    if t > 0.0:
+        tx, ty = int(round(w * t)), int(round(h * t))
+        if w - 2 * tx >= 2 and h - 2 * ty >= 2:
+            arr = arr[ty:h - ty, tx:w - tx]
+    h, w = arr.shape[:2]
+    scale = min(1.0, float(max_side) / float(max(h, w)))
+    sw = max(2, int(round(w * scale)))
+    sh = max(2, int(round(h * scale)))
+    small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32).reshape(-1, 3)
+    n_pix = int(lab.shape[0])
+    if n_pix <= 0:
+        return []
+    kk = max(1, min(int(k), n_pix))
+    if kk == 1:
+        centers = lab.mean(axis=0, keepdims=True)
+        labels = np.zeros((n_pix, 1), dtype=np.int32)
+    else:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5)
+        cv2.setRNGSeed(0)
+        _, labels, centers = cv2.kmeans(lab, kk, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+        if centers is None:
+            return []
+        centers = np.asarray(centers, dtype=np.float32).reshape(-1, 3)
+        labels = np.asarray(labels).reshape(-1)
+    out: list[tuple[tuple[float, float, float], float]] = []
+    for i in range(len(centers)):
+        cnt = int((labels == i).sum()) if len(centers) > 1 else n_pix
+        if cnt <= 0:
+            continue
+        c = np.clip(centers[i], 0, 255).astype(np.uint8).reshape(1, 1, 3)
+        bgr = cv2.cvtColor(c, cv2.COLOR_LAB2BGR)
+        b, g, r = bgr[0, 0].astype(np.float32) / 255.0
+        out.append(((float(r), float(g), float(b)), cnt / float(max(n_pix, 1))))
+    out.sort(key=lambda it: it[1], reverse=True)
+    return out
+
+
 def resize_max(img: np.ndarray, max_side: int = 1024) -> np.ndarray:
     h, w = img.shape[:2]
     m = max(h, w)
@@ -294,12 +380,15 @@ def make_default_texture(label: str, size: tuple[int, int] = (512, 512)) -> np.n
     rng = np.random.default_rng(seed)
     base_colors = {
         "laptop": (0.16, 0.17, 0.19),
+        "laptop_closed": (0.17, 0.18, 0.20),
         "book": (0.62, 0.28, 0.22),
         "phone": (0.10, 0.11, 0.14),
         "tissue_box": (0.86, 0.86, 0.84),
         "desk": (0.55, 0.40, 0.28),
         "mug": (0.78, 0.78, 0.80),
         "mouse": (0.22, 0.22, 0.25),
+        "glasses_case": (0.88, 0.87, 0.83),
+        "pen": (0.20, 0.21, 0.25),
         "default": (0.65, 0.65, 0.68),
     }
     r, g, b = base_colors.get(label, base_colors["default"])

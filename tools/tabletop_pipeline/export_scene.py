@@ -13,7 +13,7 @@ from .asset_norm import inspect_asset_dims, normalize_asset
 from .geometry import OrientedFootprint, yaw_to_quaternion
 from .io_utils import ensure_dir, imread_unicode, imwrite_unicode, save_json
 from .obj_writer import write_mtl, write_obj_corners
-from .procedural import DEFAULT_COLORS_RGB, build_object, infer_shape
+from .procedural import build_object, infer_shape
 from .circle_table import resolve_table_geometry
 from .textures import crop_oriented_top_texture, crop_quad_texture, mean_rgb_bgr01
 
@@ -116,7 +116,8 @@ def resolve_texture_choice(choice: Any, *, footprint: OrientedFootprint | None,
                            annotations: dict[str, Any], scene_input_dir: Path, input_root: Path,
                            img_cache: dict[str, np.ndarray], out_size: tuple[int, int] = (512, 512),
                            inset_ratio: float = 0.03,
-                           mask_polygon_world: np.ndarray | list | None = None) -> np.ndarray | None:
+                           mask_polygon_world: np.ndarray | list | None = None,
+                           occluder_polygons_world: list | None = None) -> np.ndarray | None:
     """解析 spec 中的纹理配置，返回 BGR 图像或 None（用程序化默认纹理/纯色）。
 
     取值：
@@ -130,7 +131,8 @@ def resolve_texture_choice(choice: Any, *, footprint: OrientedFootprint | None,
     if isinstance(choice, bool):
         return None if not choice else (crop_oriented_top_texture(
             rect_top, footprint, table_cm, px_per_cm, out_size=out_size, inset_ratio=inset_ratio,
-            mask_polygon_world=mask_polygon_world)
+            mask_polygon_world=mask_polygon_world,
+            occluder_polygons_world=occluder_polygons_world)
             if rect_top is not None and footprint is not None else None)
     s = str(choice).strip()
     low = s.lower()
@@ -141,7 +143,8 @@ def resolve_texture_choice(choice: Any, *, footprint: OrientedFootprint | None,
             return None
         return crop_oriented_top_texture(rect_top, footprint, table_cm, px_per_cm,
                                          out_size=out_size, inset_ratio=inset_ratio,
-                                         mask_polygon_world=mask_polygon_world)
+                                         mask_polygon_world=mask_polygon_world,
+                                         occluder_polygons_world=occluder_polygons_world)
     if low.startswith("quad:"):
         qname = s.split(":", 1)[1].strip()
         q = (annotations.get("texture_quads") or {}).get(qname)
@@ -280,11 +283,21 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
             # --- 纹理解析 ---
             textures: dict[str, np.ndarray] = {}
             top_choice = tex_cfg.get("top", "auto")
+            # 位于该物体上方的堆叠物体（on_top_of 指向本物体）遮挡的区域需从顶面贴图修补
+            occluder_polys: list = []
+            for other in layout.get("objects", []):
+                if other is entry:
+                    continue
+                sup = other.get("on_top_of")
+                sup_list = sup if isinstance(sup, list) else ([sup] if sup else [])
+                if any(str(s) == oid for s in sup_list) and other.get("mask_polygon_world"):
+                    occluder_polys.append(other["mask_polygon_world"])
             top_img = resolve_texture_choice(
                 top_choice, footprint=fp, rect_top=rect_top_bgr, table_cm=table_cm, px_per_cm=px_per_cm,
                 annotations=annotations, scene_input_dir=scene_input_dir, input_root=input_root,
                 img_cache=img_cache, out_size=(512, 512), inset_ratio=float(tex_cfg.get("top_inset", 0.03)),
-                mask_polygon_world=entry.get("mask_polygon_world"))
+                mask_polygon_world=entry.get("mask_polygon_world"),
+                occluder_polygons_world=occluder_polys or None)
             if top_img is not None:
                 textures["top"] = top_img
             if shape in ("laptop", "monitor"):
@@ -296,12 +309,17 @@ def export_scene_dir(layout: dict[str, Any], spec: dict[str, Any], output_dir: s
                 if screen_img is not None:
                     textures["screen"] = screen_img
             # --- 样式/材质 ---
-            default_color = DEFAULT_COLORS_RGB.get(label, DEFAULT_COLORS_RGB.get(shape, DEFAULT_COLORS_RGB["default"]))
+            # 不强制注入默认颜色：未显式给 material.color 时，由 build_object 根据
+            # 实拍裁图色板自动估计外壳主色（没有裁图时再回退到 DEFAULT_COLORS_RGB）。
             style = {
-                "color": mat_cfg.get("color", default_color),
                 "ks": mat_cfg.get("ks"),
                 "ns": mat_cfg.get("ns"),
             }
+            if mat_cfg.get("color") is not None:
+                style["color"] = mat_cfg["color"]
+            for extra_key in ("clip_color", "band_color", "corner_radius_cm", "wheel"):
+                if mat_cfg.get(extra_key) is not None:
+                    style[extra_key] = mat_cfg[extra_key]
             style = {k: v for k, v in style.items() if v is not None}
             if shape == "laptop" and dims.get("screen_tilt_deg") is not None:
                 style["screen_tilt_deg"] = dims["screen_tilt_deg"]

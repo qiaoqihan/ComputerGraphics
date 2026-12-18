@@ -24,7 +24,11 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .textures import make_default_texture, mean_rgb_bgr01
+from .textures import (
+    extract_palette_bgr01,
+    make_default_texture,
+    mean_rgb_bgr01,
+)
 
 
 @dataclass
@@ -83,6 +87,10 @@ class Atlas:
         w, h = max(2, x1 - x0), max(2, y1 - y0)
         if img_bgr.ndim == 2:
             img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_GRAY2BGR)
+        if img_bgr.dtype.kind == "f":
+            img_bgr = (np.clip(img_bgr[..., :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        elif img_bgr.dtype != np.uint8:
+            img_bgr = np.clip(img_bgr[..., :3], 0, 255).astype(np.uint8)
         resized = cv2.resize(img_bgr, (w, h), interpolation=cv2.INTER_AREA)
         self.img[y0:y1, x0:x1] = resized
         return (x0 / self.width, y0 / self.height, x1 / self.width, y1 / self.height)
@@ -266,6 +274,41 @@ def _solid_bgr(rgb01: tuple[float, float, float], shade: float = 1.0) -> tuple[i
     return b, g, r
 
 
+def _luminance(rgb01) -> float:
+    return float(0.2126 * rgb01[0] + 0.7152 * rgb01[1] + 0.0722 * rgb01[2])
+
+
+def _auto_color_from_photo(top_img: np.ndarray | None, default_rgb, *,
+                           lum_range: tuple[float, float] = (0.04, 0.92), k: int = 4,
+                           fallback_to_default: bool = False) -> tuple[float, float, float]:
+    """从实拍裁图色板中选择符合亮度区间的代表色。
+
+    使用 Lab 空间 k-means 主色板并按像素占比排序；例如深色电子设备可跳过
+    白色桌面/高光簇，亮色眼镜盒可跳过阴影簇。没有可用裁图或提取失败时返回默认色。
+    """
+    if top_img is None:
+        return tuple(float(c) for c in default_rgb)
+    try:
+        pal = extract_palette_bgr01(top_img, k=k)
+    except Exception:
+        pal = []
+    if not pal:
+        return tuple(float(c) for c in default_rgb)
+    lo, hi = float(lum_range[0]), float(lum_range[1])
+    for rgb, _w in pal:
+        if lo <= _luminance(rgb) <= hi:
+            return tuple(float(c) for c in rgb)
+    if fallback_to_default:
+        return tuple(float(c) for c in default_rgb)
+    # 所有簇都落在亮度区间外：选最接近的簇并把亮度夹回区间
+    best = min(pal, key=lambda it: min(abs(_luminance(it[0]) - lo),
+                                       abs(_luminance(it[0]) - hi)))[0]
+    lum = _luminance(best)
+    target = lo if lum < lo else hi
+    scale = target / max(lum, 1e-4)
+    return tuple(float(min(1.0, max(0.0, c * scale))) for c in best)
+
+
 def make_gradient_side(rgb01: tuple[float, float, float], size: tuple[int, int] = (256, 512),
                        top_shade: float = 1.08, bottom_shade: float = 0.72,
                        noise: float = 1.5) -> np.ndarray:
@@ -280,6 +323,118 @@ def make_gradient_side(rgb01: tuple[float, float, float], size: tuple[int, int] 
         rng = np.random.default_rng(12345)
         n = rng.normal(0.0, noise, size=(h, w, 1)).astype(np.float32)
         img = np.clip(img.astype(np.float32) + n, 0, 255).astype(np.uint8)
+    return img
+
+
+def make_laptop_closed_top_texture(rgb01: tuple[float, float, float] = (0.17, 0.18, 0.20),
+                                   size: tuple[int, int] = (768, 512)) -> np.ndarray:
+    """合盖笔记本顶盖默认纹理：拉丝金属渐变 + 内压边 + 中置 Y 形徽标 + 后缘铰链/角标。"""
+    w, h = size
+    rng = np.random.default_rng(20261218)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    # 拉丝：沿水平方向拉伸的细纹 + 缓慢明暗
+    grain = rng.normal(0.0, 1.0, size=(h, w)).astype(np.float32)
+    grain = cv2.blur(grain, (25, 1))
+    grain = grain / max(float(grain.std()), 1e-4) * 0.022
+    grad = 0.06 * (1.0 - yy / max(h - 1, 1)) - 0.03 + 0.03 * (xx / max(w - 1, 1) - 0.5)
+    base = np.array(_solid_bgr(rgb01), dtype=np.float32)
+    shade = 1.0 + grain + grad
+    img = np.clip(base[None, None, :] * shade[:, :, None], 0, 255).astype(np.uint8)
+    # 顶盖外缘压边线（比盖面略暗）
+    pad_x, pad_y = int(w * 0.035), int(h * 0.045)
+    cv2.rectangle(img, (pad_x, pad_y), (w - 1 - pad_x, h - 1 - pad_y),
+                  _solid_bgr(rgb01, 0.74), 3, cv2.LINE_AA)
+    # 中置 Y 形徽标（三片爪形微亮金属条）
+    cx, cy = int(w * 0.52), int(h * 0.56)
+    arm = int(min(w, h) * 0.115)
+    thick = max(4, int(min(w, h) * 0.020))
+    emblem_hi = _solid_bgr((0.46, 0.48, 0.52), 1.0)
+    emblem_lo = _solid_bgr(rgb01, 0.52)
+    arms = [((cx, cy), (cx - int(arm * 0.92), cy - int(arm * 1.15))),
+            ((cx, cy), (cx + int(arm * 0.92), cy - int(arm * 1.15))),
+            ((cx, cy), (cx, cy + int(arm * 1.55)))]
+    for p0, p1 in arms:
+        cv2.line(img, (p0[0] + 2, p0[1] + 2), (p1[0] + 2, p1[1] + 2), emblem_lo, thick + 3, cv2.LINE_AA)
+        cv2.line(img, p0, p1, emblem_hi, thick, cv2.LINE_AA)
+        cv2.line(img, (p0[0] - 1, p0[1] - 1), (p1[0] - 1, p1[1] - 1),
+                 _solid_bgr((0.62, 0.64, 0.68), 1.0), max(1, thick // 3), cv2.LINE_AA)
+    # 后缘两处转轴盖
+    hinge_w, hinge_h = int(w * 0.085), int(h * 0.035)
+    hinge_col = (24, 24, 26)
+    for fx in (0.22, 0.77):
+        hx = int(w * fx)
+        cv2.rectangle(img, (hx - hinge_w // 2, pad_y - hinge_h // 2),
+                      (hx + hinge_w // 2, pad_y + hinge_h // 2), hinge_col, -1)
+        cv2.rectangle(img, (hx - hinge_w // 2, pad_y - hinge_h // 2),
+                      (hx + hinge_w // 2, pad_y + hinge_h // 2), _solid_bgr(rgb01, 0.55), 1, cv2.LINE_AA)
+    # 左上角竖向 Lenovo 贴标
+    tag_w, tag_h = int(w * 0.028), int(h * 0.165)
+    tx, ty = int(w * 0.045), int(h * 0.09)
+    cv2.rectangle(img, (tx, ty), (tx + tag_w, ty + tag_h), (232, 232, 230), -1)
+    tag = np.full((tag_h, tag_w, 3), (232, 232, 230), dtype=np.uint8)
+    cv2.putText(tag, "Lenovo", (2, int(tag_w * 0.86)), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                (40, 40, 44), 1, cv2.LINE_AA)
+    tag = cv2.rotate(tag, cv2.ROTATE_90_CLOCKWISE)
+    hh = min(tag.shape[0], h - ty)
+    ww = min(tag.shape[1], w - tx)
+    img[ty:ty + hh, tx:tx + ww] = tag[:hh, :ww]
+    return img
+
+
+def make_case_side_texture(rgb01: tuple[float, float, float], seam_frac: float = 0.46,
+                           size: tuple[int, int] = (256, 512)) -> np.ndarray:
+    """胶囊眼镜盒侧壁纹理：塑料渐变 + 水平合缝线 + 细颗粒（seam_frac 为距底部高度比例）。"""
+    w, h = size
+    img = make_gradient_side(rgb01, size=(w, h), top_shade=1.05, bottom_shade=0.80, noise=1.8)
+    sf = max(0.05, min(0.95, float(seam_frac)))
+    y = int(round((1.0 - sf) * (h - 1)))
+    cv2.line(img, (0, y - 2), (w - 1, y - 2), _solid_bgr(rgb01, 0.58), 2, cv2.LINE_AA)
+    cv2.line(img, (0, y + 1), (w - 1, y + 1), _solid_bgr(rgb01, 0.42), 3, cv2.LINE_AA)
+    cv2.line(img, (0, y + 4), (w - 1, y + 4), _solid_bgr(rgb01, 1.08), 2, cv2.LINE_AA)
+    return img
+
+
+def _ellipse_mask_top_texture(img_bgr01: np.ndarray, fill_rgb: tuple[float, float, float],
+                              size: int = 512, rx: float = 0.47, ry: float = 0.42,
+                              cy: float = 0.48) -> np.ndarray:
+    """把俯拍裁图四角的桌面背景替换为物体主色：羽化椭圆内保留照片，角部填主色。
+
+    鼠标等圆润物体的轴对齐裁图必然把四角桌面拍进去，而圆顶的平面投影 UV 会把
+    裁图角点映射到肩部，若不处理会让浅色桌面染白外壳边缘。
+    """
+    src = np.asarray(img_bgr01)
+    if src.ndim == 2:
+        src = cv2.cvtColor(src, cv2.COLOR_GRAY2BGR)
+    if src.shape[2] == 4:
+        src = src[:, :, :3]
+    src = src.astype(np.float32)
+    if img_bgr01.dtype != np.float32 and np.nanmax(src) > 1.5:
+        src = src / 255.0
+    src = cv2.resize(np.clip(src, 0.0, 1.0), (size, size), interpolation=cv2.INTER_AREA)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    nx = (xx / max(size - 1, 1) - 0.5) / max(rx, 1e-3)
+    ny = (yy / max(size - 1, 1) - cy) / max(ry, 1e-3)
+    dist = np.sqrt(nx * nx + ny * ny)
+    # 椭圆内 alpha=1，边缘 0.12 宽度羽化过渡到主色
+    alpha = np.clip((1.0 - dist) / 0.12, 0.0, 1.0)[..., None]
+    fill_bgr = np.array([fill_rgb[2], fill_rgb[1], fill_rgb[0]], dtype=np.float32)[None, None, :]
+    fill_bgr = np.broadcast_to(fill_bgr * 0.85, src.shape)
+    return np.clip(src * alpha + fill_bgr * (1.0 - alpha), 0.0, 1.0).astype(np.float32)
+
+
+def make_pen_texture(rgb01: tuple[float, float, float],
+                     size: tuple[int, int] = (768, 512)) -> np.ndarray:
+    """笔杆纹理（u 沿笔长，v 按俯视平面投影）：细颗粒 + 握持段压暗 + 笔夹滑槽与中缝线。"""
+    w, h = size
+    img = make_gradient_side(rgb01, size=(w, h), top_shade=0.98, bottom_shade=0.94, noise=1.6)
+    x_lo, x_hi = int(w * 0.08), int(w * 0.235)
+    img[:, x_lo:x_hi] = np.clip(img[:, x_lo:x_hi].astype(np.float32) * 0.86, 0, 255).astype(np.uint8)
+    cv2.line(img, (x_lo, 0), (x_lo, h - 1), _solid_bgr(rgb01, 0.55), 2, cv2.LINE_AA)
+    cv2.line(img, (x_hi, 0), (x_hi, h - 1), _solid_bgr(rgb01, 0.55), 2, cv2.LINE_AA)
+    cv2.line(img, (int(w * 0.47), 0), (int(w * 0.47), h - 1), _solid_bgr(rgb01, 0.62), 2, cv2.LINE_AA)
+    # 笔夹滑槽位于俯视可见的顶部中线（v≈0.5）
+    cv2.line(img, (int(w * 0.16), int(h * 0.50)), (int(w * 0.44), int(h * 0.50)),
+             _solid_bgr(rgb01, 0.70), max(2, h // 80), cv2.LINE_AA)
     return img
 
 
@@ -559,7 +714,7 @@ def add_beveled_box(mesh: ProcMesh, x0: float, x1: float, y0: float, y1: float,
     center = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (z0 + z1) / 2.0)
     # 6 个主面（在原始外表面上向内缩进 b）
     mesh.add_quad_unshared([(x0 + b, y1, z0 + b), (x0 + b, y1, z1 - b),
-                            (x1 - b, y1, z1 - b), (x1 - b, y1, z0 - b)], _uv_top(rt))
+                            (x1 - b, y1, z1 - b), (x1 - b, y1, z0 + b)], _uv_top(rt))
     mesh.add_quad_unshared([(x0 + b, y0, z0 + b), (x1 - b, y0, z0 + b),
                             (x1 - b, y0, z1 - b), (x0 + b, y0, z1 - b)], _uv_side(rb))
     mesh.add_quad_unshared([(x0 + b, y0 + b, z1), (x1 - b, y0 + b, z1),
@@ -793,11 +948,13 @@ def add_cylinder_between(mesh: ProcMesh, p0, p1, radius: float, segments: int = 
 
 def add_mouse(mesh: ProcMesh, width: float, depth: float, height: float,
               segments: int = 40, rings: int = 12,
-              uv_rect: tuple[float, float, float, float] | None = None) -> None:
-    """鼠标外形：超椭圆平面轮廓 + 前低后高的圆顶 + 独立滚轮。
+              uv_rect: tuple[float, float, float, float] | None = None,
+              wheel: bool = True) -> None:
+    """鼠标外形：超椭圆平面轮廓 + 前低后高的圆顶 + 可选独立滚轮。
 
     底面 y=0，长轴沿 Z（+Z 为前端），高 3.5cm 左右；顶点共享以得到平滑着色，
-    顶面 UV 用平面投影与俯拍裁图对齐（TL=(-x,-z)）。
+    顶面 UV 用平面投影与俯拍裁图对齐（TL=(-x,-z)）。wheel=False 时生成无滚轮的
+    整壳鹅卵石造型（如无滚轮的无线便携鼠标）。
     """
     a = float(width) / 2.0
     b = float(depth) / 2.0
@@ -859,15 +1016,239 @@ def add_mouse(mesh: ProcMesh, width: float, depth: float, height: float,
         mesh.faces.append((bot_center, bot_ring[si], bot_ring[j]))
 
     # 滚轮：放在前部中线上，略微露出顶面
-    wheel_r = max(0.28, min(0.55, 0.12 * depth))
-    wheel_len = max(0.7, min(1.3, 0.10 * width))
-    zw = 0.30 * depth
-    rw = min(0.95, abs(zw) / max(b, 1e-6))
-    y_surf = surf_y(rw, zw / b)
-    y_w = y_surf - 0.15 * wheel_r
-    wheel_uv = (0.75, 0.5, 0.75, 0.5)
-    add_cylinder_between(mesh, (-wheel_len / 2.0, y_w, zw), (wheel_len / 2.0, y_w, zw),
-                         radius=wheel_r, segments=18, uv_rect=wheel_uv)
+    if wheel:
+        wheel_r = max(0.28, min(0.55, 0.12 * depth))
+        wheel_len = max(0.7, min(1.3, 0.10 * width))
+        zw = 0.30 * depth
+        rw = min(0.95, abs(zw) / max(b, 1e-6))
+        y_surf = surf_y(rw, zw / b)
+        y_w = y_surf - 0.15 * wheel_r
+        wheel_uv = (0.75, 0.5, 0.75, 0.5)
+        add_cylinder_between(mesh, (-wheel_len / 2.0, y_w, zw), (wheel_len / 2.0, y_w, zw),
+                             radius=wheel_r, segments=18, uv_rect=wheel_uv)
+
+
+def _rounded_rect_outline(half_w: float, half_d: float, corner_radius: float,
+                          segments_per_corner: int = 8) -> list[tuple[float, float]]:
+    """圆角矩形平面轮廓点列（逆时针，从 +X,-Z 角开始）。"""
+    hw, hd = float(half_w), float(half_d)
+    r = max(0.0, min(float(corner_radius), hw, hd))
+    seg = max(2, int(segments_per_corner))
+    pts: list[tuple[float, float]] = []
+    corners = [
+        (hw - r, -hd + r, -0.5 * math.pi),
+        (hw - r, hd - r, 0.0),
+        (-hw + r, hd - r, 0.5 * math.pi),
+        (-hw + r, -hd + r, math.pi),
+    ]
+    for cx, cz, a0 in corners:
+        for k in range(seg + 1):
+            a = a0 + 0.5 * math.pi * k / float(seg)
+            pts.append((cx + r * math.cos(a), cz + r * math.sin(a)))
+    return pts
+
+
+def _stadium_outline(half_w: float, half_d: float, seg: int = 22) -> list[tuple[float, float]]:
+    """胶囊（跑道/体育场）平面轮廓：两段半圆 + 两段直边。"""
+    hw, hd = max(float(half_w), 1e-3), max(float(half_d), 1e-3)
+    r = min(hw, hd)
+    a = max(0.0, hw - r)
+    seg = max(6, int(seg))
+    pts: list[tuple[float, float]] = []
+    # 右半圆：-pi/2 -> pi/2
+    for k in range(seg + 1):
+        ang = -0.5 * math.pi + math.pi * k / float(seg)
+        pts.append((a + r * math.cos(ang), r * math.sin(ang)))
+    # 上直边：(a, r) -> (-a, r)
+    n_straight = max(2, seg // 3)
+    for k in range(1, n_straight):
+        t = k / float(n_straight)
+        pts.append((a - 2.0 * a * t, r))
+    # 左半圆：pi/2 -> 3pi/2
+    for k in range(seg + 1):
+        ang = 0.5 * math.pi + math.pi * k / float(seg)
+        pts.append((-a + r * math.cos(ang), r * math.sin(ang)))
+    # 下直边：(-a, -r) -> (a, -r)
+    for k in range(1, n_straight):
+        t = k / float(n_straight)
+        pts.append((-a + 2.0 * a * t, -r))
+    return pts
+
+
+def _outline_loft(mesh: ProcMesh, outline: list[tuple[float, float]],
+                  profile: list[tuple[float, float]],
+                  uv_top: tuple[float, float, float, float],
+                  uv_side: tuple[float, float, float, float],
+                  uv_bottom: tuple[float, float, float, float]) -> None:
+    """把平面闭合轮廓按 (y, 缩放系数) 剖面自下而上放样，并封闭顶/底盖。
+
+    侧壁共享环顶点（倒角高光平滑），顶/底盖用独立顶点（平面硬边）；顶/底盖 UV
+    按各自缩放后的平面包围盒铺满对应矩形，便于把俯拍裁图直接对齐到顶面。
+    """
+    if len(outline) < 3 or len(profile) < 2:
+        return
+    n = len(outline)
+    ys = [float(p[0]) for p in profile]
+    scales = [float(p[1]) for p in profile]
+    if ys[0] > ys[-1]:
+        ys, scales = ys[::-1], scales[::-1]
+    y_bot, y_top = float(ys[0]), float(ys[-1])
+    y_span = max(y_top - y_bot, 1e-9)
+    acc_len = [0.0]
+    for i in range(n):
+        x0, z0 = outline[i]
+        x1, z1 = outline[(i + 1) % n]
+        acc_len.append(acc_len[-1] + math.hypot(x1 - x0, z1 - z0))
+    perim = max(acc_len[-1], 1e-9)
+    su0, sv0, su1, sv1 = uv_side
+    rings: list[list[int]] = []
+    ring_u: list[list[float]] = []
+    ring_v: list[float] = []
+    for y, s in zip(ys, scales):
+        t = (y - y_bot) / y_span
+        v = sv1 - (sv1 - sv0) * t
+        ru = [su0 + (su1 - su0) * (acc_len[i] / perim) for i in range(n)]
+        ring = [mesh.add_vertex((outline[i][0] * s, y, outline[i][1] * s), (ru[i], v))
+                for i in range(n)]
+        rings.append(ring)
+        ring_u.append(ru)
+        ring_v.append(v)
+    body_center = np.array([0.0, 0.5 * (y_bot + y_top), 0.0], dtype=np.float64)
+    for k in range(len(ys) - 1):
+        s0, s1 = scales[k], scales[k + 1]
+        yk0, yk1 = ys[k], ys[k + 1]
+        for i in range(n):
+            j = (i + 1) % n
+            xi, zi = outline[i]
+            xj, zj = outline[j]
+            pts = [(xi * s0, yk0, zi * s0), (xj * s0, yk0, zj * s0),
+                   (xj * s1, yk1, zj * s1), (xi * s1, yk1, zi * s1)]
+            uvs = [(ring_u[k][i], ring_v[k]), (ring_u[k][j], ring_v[k]),
+                   (ring_u[k + 1][j], ring_v[k + 1]), (ring_u[k + 1][i], ring_v[k + 1])]
+            mesh.add_quad_outward(pts, uvs, body_center)
+    # 顶/底盖：按各自缩放后的平面包围盒铺满 UV 矩形
+    for is_top in (False, True):
+        k = -1 if is_top else 0
+        y, s = ys[k], scales[k]
+        u0, v0, u1, v1 = uv_top if is_top else uv_bottom
+        rxm = max(abs(x) for x, _z in outline) * max(abs(s), 1e-6)
+        rzm = max(abs(z) for _x, z in outline) * max(abs(s), 1e-6)
+        rxm, rzm = max(rxm, 1e-6), max(rzm, 1e-6)
+
+        def cap_uv(px: float, pz: float) -> tuple[float, float]:
+            return (u0 + (px / rxm * 0.5 + 0.5) * (u1 - u0),
+                    v0 + (pz / rzm * 0.5 + 0.5) * (v1 - v0))
+
+        cap_c = (u0 + 0.5 * (u1 - u0), v0 + 0.5 * (v1 - v0))
+        orient_center = np.array([0.0, y - 1.0 if is_top else y + 1.0, 0.0], dtype=np.float64)
+        for i in range(n):
+            j = (i + 1) % n
+            xi, zi = outline[i]
+            xj, zj = outline[j]
+            pts = [(0.0, y, 0.0), (xi * s, y, zi * s), (xj * s, y, zj * s)]
+            uvs = [cap_c, cap_uv(xi * s, zi * s), cap_uv(xj * s, zj * s)]
+            add_tri_outward(mesh, pts, uvs, orient_center)
+
+
+def add_rounded_rect_loft(mesh: ProcMesh, half_w: float, half_d: float, corner_radius: float,
+                          profile: list[tuple[float, float]],
+                          uv_top: tuple[float, float, float, float],
+                          uv_side: tuple[float, float, float, float],
+                          uv_bottom: tuple[float, float, float, float],
+                          segments_per_corner: int = 8) -> None:
+    """圆角矩形轮廓放样（合盖笔记本底壳/上盖等薄板）：profile 为自下而上 (y, 缩放)。"""
+    outline = _rounded_rect_outline(half_w, half_d, corner_radius, segments_per_corner)
+    _outline_loft(mesh, outline, profile, uv_top, uv_side, uv_bottom)
+
+
+def add_capsule_case(mesh: ProcMesh, width: float, depth: float, height: float,
+                     uv_top: tuple[float, float, float, float],
+                     uv_side: tuple[float, float, float, float],
+                     uv_bottom: tuple[float, float, float, float],
+                     segments: int = 22, profile_subdiv: int = 3) -> None:
+    """胶囊/跑道形眼镜盒：圆角平面 + 鼓腹圆顶 + 平底，合盖缝由侧壁纹理表现。"""
+    w = float(width)
+    d = float(depth)
+    h = float(height)
+    hw = max(w, d) * 0.5
+    hd = min(w, d) * 0.5
+    prof = smooth_profile([
+        (0.82, 0.0), (0.93, 0.035 * h), (0.985, 0.12 * h), (1.0, 0.28 * h),
+        (1.0, 0.64 * h), (0.99, 0.80 * h), (0.955, 0.90 * h), (0.89, 0.96 * h),
+        (0.78, 1.0 * h),
+    ], subdiv=max(1, int(profile_subdiv)))
+    # smooth_profile 输入/输出为 (半径, y)，放样剖面需要 (y, 缩放系数)
+    prof_y_s = [(float(y), float(s)) for s, y in prof]
+    outline = _stadium_outline(hw, hd, seg=max(6, int(segments)))
+    _outline_loft(mesh, outline, prof_y_s, uv_top, uv_side, uv_bottom)
+
+
+def add_pen(mesh: ProcMesh, length: float, radius: float,
+            uv_body: tuple[float, float, float, float],
+            uv_clip: tuple[float, float, float, float],
+            uv_band: tuple[float, float, float, float],
+            segments: int = 28, add_details: bool = True) -> None:
+    """卧放的中性笔/签字笔：沿 X 轴，笔尖在 -X、按压端在 +X，底面贴 y=0。
+
+    笔杆 UV 的 v 按俯视平面投影（v=0.5+0.5*sinθ）分配，使俯拍裁图可以直接
+    铺到笔杆朝上的半圈表面（与鼠标顶面平面投影同一思路）；add_details 控制是否
+    追加银色装饰环与顶部笔夹几何（已有俯拍贴图时这些细节由贴图表达）。
+    """
+    L = float(length)
+    r = max(0.05, float(radius))
+    seg = max(8, int(segments))
+    # 沿笔长的半径系数剖面：(半径系数, x 占比)，0=笔尖，1=按压端
+    prof = smooth_profile([
+        (0.08, 0.0), (0.30, 0.012), (0.72, 0.030), (0.96, 0.060), (1.00, 0.105),
+        (1.00, 0.275), (1.00, 0.455), (0.99, 0.600), (0.975, 0.790), (0.94, 0.900),
+        (0.82, 0.955), (0.56, 0.975), (0.30, 0.990), (0.12, 0.997), (0.04, 1.0),
+    ], subdiv=2)
+    bu0, bv0, bu1, bv1 = uv_body
+    rings: list[list[int]] = []
+    ring_x: list[float] = []
+    ring_su: list[float] = []
+    for f, xf in prof:
+        xf_c = max(0.0, min(1.0, float(xf)))
+        x = -L * 0.5 + xf_c * L
+        rf = max(0.02, float(f)) * r
+        ring_x.append(x)
+        ring_su.append(bu0 + (bu1 - bu0) * xf_c)
+        row: list[int] = []
+        for i in range(seg + 1):
+            th = 2.0 * math.pi * i / float(seg)
+            y = r + rf * math.cos(th)
+            z = rf * math.sin(th)
+            # 俯视平面投影：z ∈ [-rf, rf] 对应图像 v ∈ [0, 1]，俯拍裁图直接贴合上半圈
+            v = bv0 + (bv1 - bv0) * (0.5 + 0.5 * math.sin(th))
+            row.append(mesh.add_vertex((x, y, z), (ring_su[-1], v)))
+        rings.append(row)
+    for k in range(len(rings) - 1):
+        center = np.array([0.5 * (ring_x[k] + ring_x[k + 1]), r, 0.0], dtype=np.float64)
+        for i in range(seg):
+            j = i + 1
+            pts = [np.array(mesh.verts[rings[k][i]]), np.array(mesh.verts[rings[k][j]]),
+                   np.array(mesh.verts[rings[k + 1][j]]), np.array(mesh.verts[rings[k + 1][i]])]
+            uvs = [mesh.uvs[rings[k][i]], mesh.uvs[rings[k][j]],
+                   mesh.uvs[rings[k + 1][j]], mesh.uvs[rings[k + 1][i]]]
+            mesh.add_quad_outward(pts, uvs, center)
+    # 首尾端盖（独立顶点，硬边）
+    for k in (0, len(rings) - 1):
+        x = ring_x[k]
+        orient = np.array([x + (0.5 if k == 0 else -0.5), r, 0.0], dtype=np.float64)
+        for i in range(seg):
+            j = i + 1
+            pts = [np.array([x, r, 0.0]), np.array(mesh.verts[rings[k][i]]),
+                   np.array(mesh.verts[rings[k][j]])]
+            uvs = [(ring_su[k], 0.5 * (bv0 + bv1)), mesh.uvs[rings[k][i]], mesh.uvs[rings[k][j]]]
+            add_tri_outward(mesh, pts, uvs, orient)
+    if add_details:
+        # 金属装饰环（笔尖后方）
+        add_cylinder_between(mesh, (-0.37 * L, r, 0.0), (-0.30 * L, r, 0.0),
+                             radius=1.015 * r, segments=max(12, seg // 2), uv_rect=uv_band)
+        # 笔夹（顶部细长条，略嵌进笔杆避免超出高度包围盒）
+        add_beveled_box(mesh, 0.12 * L, 0.42 * L, r * 1.55, r * 1.99, -0.22 * r, 0.22 * r,
+                        bevel=min(0.05, 0.25 * r), uv_top=uv_clip, uv_side=uv_clip,
+                        uv_bottom=uv_clip, uv_chamfer=uv_clip)
 
 
 def add_tissue_sheet(mesh: ProcMesh, y_top: float, slot_w: float, slot_d: float,
@@ -1450,9 +1831,9 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
     """程序化生成一个物体。
 
     参数：
-        shape: 'box' | 'tissue_box' | 'desk' | 'laptop' | 'cylinder' | 'ellipsoid'
-               | 'book' | 'phone' | 'mouse' | 'monitor' | 'keyboard' | 'plant'
-               | 'banana' | 'mug'
+        shape: 'box' | 'tissue_box' | 'desk' | 'laptop' | 'laptop_closed' | 'cylinder'
+               | 'ellipsoid' | 'book' | 'phone' | 'mouse' | 'monitor' | 'keyboard'
+               | 'plant' | 'banana' | 'mug' | 'vase' | 'glasses_case' | 'pen'
         dims:  cm 尺寸，见各分支
         textures: {'top': BGR数组, 'screen': BGR数组, ...}（可选，缺失则用程序化默认纹理）
         style: {'color': (r,g,b), 'ks': float, 'ns': float, 'screen_tilt_deg': float, ...}
@@ -1641,6 +2022,65 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
         return {"mesh": mesh, "atlas": atlas.img,
                 "kd": style.get("color", mean_rgb),
                 "ks": float(style.get("ks", 0.06)), "ns": float(style.get("ns", 12.0))}
+
+    # ---------------- laptop_closed ----------------
+    if shape == "laptop_closed":
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        top_img = textures.get("top")
+        forced_rgb = style.get("color")
+        default_rgb = tuple(float(c) for c in DEFAULT_COLORS_RGB["laptop_closed"])
+        if forced_rgb is not None:
+            shell_rgb = tuple(float(c) for c in forced_rgb)
+        else:
+            # 深色金属机身：跳过实拍裁图里的白色桌面/强高光簇
+            shell_rgb = _auto_color_from_photo(top_img, default_rgb, lum_range=(0.04, 0.34), k=4)
+        if top_img is None:
+            top_img = make_laptop_closed_top_texture(shell_rgb)
+        side_rgb = tuple(c * 0.88 for c in shell_rgb)
+        dark_rgb = tuple(c * 0.55 for c in shell_rgb)
+        atlas = Atlas(1536, 512, bg_bgr=(96, 96, 96))
+        top_rect = atlas.place(top_img, (0, 0, 1024, 512))
+        side_rect = atlas.place(make_gradient_side(side_rgb, (256, 512), top_shade=1.12,
+                                                   bottom_shade=0.66, noise=1.2),
+                                (1024, 0, 1280, 512))
+        dark_rect = atlas.solid(dark_rgb, (1280, 0, 1536, 512), shade=1.0)
+        bt = float(dims.get("base_thickness", 0.56 * h))
+        bt = max(0.35, min(h * 0.72, bt))
+        gap = min(0.08, 0.05 * h)
+        lid_y0 = bt + gap
+        lid_y1 = h
+        if lid_y1 - lid_y0 < 0.2:
+            lid_y1 = lid_y0 + 0.2
+        lid_h = lid_y1 - lid_y0
+        mesh = ProcMesh()
+        cr = float(style.get("corner_radius_cm", min(1.3, 0.085 * min(w, d))))
+        base_inset = min(0.22, 0.015 * min(w, d))
+        # 底壳略内缩，和上盖之间留出合盖缝隙
+        add_rounded_rect_loft(
+            mesh, w * 0.5 - base_inset, d * 0.5 - base_inset, max(0.2, cr - 0.1),
+            [(0.0, 0.985), (min(0.35, 0.30 * bt), 1.0), (bt, 1.0)],
+            uv_top=dark_rect, uv_side=side_rect, uv_bottom=dark_rect)
+        # 上盖：圆角边 + 顶部窄倒角
+        bevel = min(0.28, 0.28 * lid_h, 0.02 * min(w, d))
+        s_top = max(0.90, 1.0 - bevel / max(0.5 * min(w, d), 1e-6))
+        add_rounded_rect_loft(
+            mesh, w * 0.5, d * 0.5, cr,
+            [(lid_y0, 0.985), (lid_y0 + min(0.25, 0.30 * lid_h), 1.0),
+             (lid_y1 - bevel, 1.0), (lid_y1, s_top)],
+            uv_top=top_rect, uv_side=side_rect, uv_bottom=dark_rect)
+        # 背部转轴盖（位于后缘）
+        hw_hinge = max(1.2, 0.085 * w)
+        hd_hinge = max(0.35, min(0.9, 0.035 * d))
+        for sx in (-1.0, 1.0):
+            cx = sx * w * 0.27
+            add_beveled_box(mesh, cx - hw_hinge * 0.5, cx + hw_hinge * 0.5,
+                            bt * 0.45, h * 0.78,
+                            -d * 0.5 - 0.10, -d * 0.5 + hd_hinge,
+                            bevel=min(0.12, 0.30 * hd_hinge), uv_top=dark_rect,
+                            uv_side=dark_rect, uv_bottom=dark_rect, uv_chamfer=dark_rect)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", shell_rgb),
+                "ks": float(style.get("ks", 0.34)), "ns": float(style.get("ns", 52.0))}
 
     # ---------------- laptop ----------------
     if shape == "laptop":
@@ -1967,18 +2407,90 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
     if shape == "mouse":
         w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
         top_img = textures.get("top")
+        photo_top = top_img is not None
         if top_img is None:
             top_img = make_mouse_texture()
-        mean_rgb = mean_rgb_bgr01(top_img)
+        forced_rgb = style.get("color")
+        default_rgb = tuple(float(c) for c in DEFAULT_COLORS_RGB["mouse"])
+        if forced_rgb is not None:
+            mouse_rgb = tuple(float(c) for c in forced_rgb)
+        else:
+            # 亮面鼠标实拍裁图常含白色高光/桌面：只取深色外壳簇
+            mouse_rgb = _auto_color_from_photo(top_img, default_rgb, lum_range=(0.02, 0.28), k=4)
+        if photo_top:
+            # 裁图四角是桌面/阴影：羽化椭圆外用外壳主色覆盖，避免圆顶肩部被染白
+            top_img = _ellipse_mask_top_texture(top_img, mouse_rgb)
+        side_rgb = tuple(c * 0.55 for c in mouse_rgb)
         atlas = Atlas(1024, 512, bg_bgr=(128, 128, 128))
         top_rect = atlas.place(top_img, (0, 0, 512, 512))
-        atlas.solid((0.10, 0.10, 0.11), (512, 0, 1024, 512))
+        atlas.solid(side_rgb, (512, 0, 1024, 512))
         mesh = ProcMesh()
+        wheel_raw = style.get("wheel", dims.get("wheel", True))
+        if isinstance(wheel_raw, str):
+            wheel = wheel_raw.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            wheel = bool(float(wheel_raw)) if isinstance(wheel_raw, (int, float)) else bool(wheel_raw)
         add_mouse(mesh, w, d, h, segments=int(style.get("segments", 48)),
-                  rings=int(style.get("rings", 16)), uv_rect=top_rect)
+                  rings=int(style.get("rings", 16)), uv_rect=top_rect, wheel=wheel)
         return {"mesh": mesh, "atlas": atlas.img,
-                "kd": style.get("color", mean_rgb),
+                "kd": style.get("color", mouse_rgb),
                 "ks": float(style.get("ks", 0.32)), "ns": float(style.get("ns", 50.0))}
+
+    # ---------------- glasses_case ----------------
+    if shape in ("glasses_case", "case", "pencil_case"):
+        w = float(dims["width"]); d = float(dims["depth"]); h = float(dims["height"])
+        if w < d:
+            w, d = d, w
+        top_img = textures.get("top")
+        forced_rgb = style.get("color")
+        default_rgb = tuple(float(c) for c in DEFAULT_COLORS_RGB["glasses_case"])
+        if forced_rgb is not None:
+            shell_rgb = tuple(float(c) for c in forced_rgb)
+        else:
+            # 浅色磨砂/亮面壳：跳过深阴影簇，取亮色主体
+            shell_rgb = _auto_color_from_photo(top_img, default_rgb, lum_range=(0.30, 0.94), k=4)
+        if top_img is None:
+            top_img = make_gradient_side(shell_rgb, size=(512, 512), top_shade=1.04,
+                                         bottom_shade=0.95, noise=2.2)
+        atlas = Atlas(1280, 512, bg_bgr=(128, 128, 128))
+        top_rect = atlas.place(top_img, (0, 0, 768, 512))
+        side_rect = atlas.place(make_case_side_texture(shell_rgb, seam_frac=0.46, size=(256, 512)),
+                                (768, 0, 1024, 512))
+        bot_rect = atlas.solid(tuple(c * 0.80 for c in shell_rgb), (1024, 0, 1280, 512))
+        mesh = ProcMesh()
+        add_capsule_case(mesh, w, d, h, uv_top=top_rect, uv_side=side_rect, uv_bottom=bot_rect,
+                         segments=int(style.get("segments", 22)))
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", shell_rgb),
+                "ks": float(style.get("ks", 0.30)), "ns": float(style.get("ns", 48.0))}
+
+    # ---------------- pen ----------------
+    if shape == "pen":
+        length = float(dims["width"])
+        radius = 0.5 * min(float(dims["depth"]), float(dims["height"]))
+        photo_top = textures.get("top")
+        forced_rgb = style.get("color")
+        default_rgb = tuple(float(c) for c in DEFAULT_COLORS_RGB["pen"])
+        if forced_rgb is not None:
+            barrel_rgb = tuple(float(c) for c in forced_rgb)
+        else:
+            barrel_rgb = _auto_color_from_photo(photo_top, default_rgb, lum_range=(0.05, 0.82), k=4)
+        clip_rgb = tuple(float(c) for c in style.get("clip_color", (0.72, 0.74, 0.78)))
+        band_rgb = tuple(float(c) for c in style.get("band_color", clip_rgb))
+        atlas = Atlas(1024, 512, bg_bgr=(128, 128, 128))
+        if photo_top is not None:
+            # 俯拍裁图直接平铺到笔杆上半圈（保留笔杆配色、笔夹、标签等真实细节）
+            body_rect = atlas.place(photo_top, (0, 0, 768, 512))
+        else:
+            body_rect = atlas.place(make_pen_texture(barrel_rgb, (768, 512)), (0, 0, 768, 512))
+        clip_rect = atlas.solid(clip_rgb, (768, 0, 896, 512), shade=1.0)
+        band_rect = atlas.solid(band_rgb, (896, 0, 1024, 512), shade=0.96)
+        mesh = ProcMesh()
+        add_pen(mesh, length, radius, body_rect, clip_rect, band_rect,
+                segments=int(style.get("segments", 28)), add_details=photo_top is None)
+        return {"mesh": mesh, "atlas": atlas.img,
+                "kd": style.get("color", barrel_rgb),
+                "ks": float(style.get("ks", 0.36)), "ns": float(style.get("ns", 64.0))}
 
     # ---------------- vase ----------------
     if shape == "vase":
@@ -2074,22 +2586,25 @@ def build_object(shape: str, dims: dict[str, float], textures: dict[str, np.ndar
 
 # 默认尺寸/材质参数表（当 objects_spec.json / 检测都没有给出时使用）
 DEFAULT_HEIGHTS_CM: dict[str, float] = {
-    "laptop": 2.0, "book": 2.0, "phone": 0.8, "tissue_box": 9.0,
+    "laptop": 2.0, "laptop_closed": 2.4, "book": 2.0, "phone": 0.8, "tissue_box": 9.0,
     "drawer_box": 13.0,
     "mug": 9.5, "cup": 9.5, "mouse": 3.5, "keyboard": 1.8, "monitor": 32.0,
     "bottle": 22.0, "bowl": 5.0, "apple": 7.5, "orange": 7.5, "banana": 3.5,
     "clock": 12.0, "vase": 16.0, "plant": 18.0, "toy": 10.0,
+    "glasses_case": 4.0, "pen": 1.1,
     "remote": 2.0, "scissors": 1.0, "default": 5.0,
 }
 
 DEFAULT_COLORS_RGB: dict[str, tuple[float, float, float]] = {
-    "laptop": (0.26, 0.27, 0.29), "book": (0.62, 0.28, 0.22), "phone": (0.10, 0.11, 0.14),
+    "laptop": (0.26, 0.27, 0.29), "laptop_closed": (0.17, 0.18, 0.20),
+    "book": (0.62, 0.28, 0.22), "phone": (0.10, 0.11, 0.14),
     "tissue_box": (0.86, 0.86, 0.84), "drawer_box": (0.74, 0.34, 0.17), "mug": (0.80, 0.80, 0.82), "cup": (0.80, 0.80, 0.82),
     "mouse": (0.24, 0.24, 0.27), "keyboard": (0.22, 0.22, 0.24), "monitor": (0.14, 0.14, 0.16),
     "bottle": (0.55, 0.70, 0.82),
     "bowl": (0.85, 0.85, 0.88), "apple": (0.78, 0.18, 0.16), "orange": (0.90, 0.52, 0.12),
     "banana": (0.92, 0.84, 0.25), "clock": (0.30, 0.30, 0.33), "vase": (0.55, 0.62, 0.72),
     "plant": (0.25, 0.55, 0.28), "toy": (0.85, 0.55, 0.30), "remote": (0.15, 0.15, 0.17),
+    "glasses_case": (0.88, 0.87, 0.83), "pen": (0.20, 0.21, 0.25),
     "default": (0.65, 0.65, 0.68),
 }
 
@@ -2098,8 +2613,18 @@ def infer_shape(label: str, explicit_shape: str | None = None) -> str:
     if explicit_shape:
         return explicit_shape.lower()
     lb = (label or "").lower()
+    if lb in ("laptop_closed", "closed_laptop", "laptop closed", "closed laptop", "合盖笔记本") \
+            or "合盖" in lb:
+        return "laptop_closed"
     if lb in ("laptop", "notebook_pc"):
         return "laptop"
+    if (lb in ("glasses_case", "glasses case", "pencil_case", "pencil case", "pen_case",
+               "eyeglass case", "眼镜盒", "眼镜包", "笔袋", "眼镜盒/笔袋")
+            or "glasses" in lb or "eyeglass" in lb or "眼镜盒" in lb or "笔袋" in lb):
+        return "glasses_case"
+    if lb in ("pen", "钢笔", "签字笔", "圆珠笔", "中性笔") \
+            or lb.startswith("pen_") or lb.endswith("_pen"):
+        return "pen"
     if "monitor" in lb or "display" in lb or "显示器" in lb or "屏幕" in lb or lb == "tv":
         return "monitor"
     if "keyboard" in lb or "键盘" in lb:

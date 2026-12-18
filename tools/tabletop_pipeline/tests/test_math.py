@@ -2103,5 +2103,135 @@ class TestReviewOptimizations(unittest.TestCase):
         self.assertGreater(len(res2["mesh"].faces), 0)
 
 
+class TestMissingAssetProceduralAndColor(unittest.TestCase):
+    """缺失外部资产的程序化替代：新形状/碰撞体/照片主色/遮挡修补。"""
+
+    def test_palette_extraction_deterministic_and_ordered(self):
+        from tabletop_pipeline.textures import extract_palette_bgr01
+        img = np.zeros((120, 120, 3), dtype=np.float32)
+        img[:, :] = (0.20, 0.20, 0.22)          # BGR 深灰主体（70%）
+        img[:36, :] = (0.70, 0.42, 0.78)         # 顶部 30% 粉色（BGR）
+        p1 = extract_palette_bgr01(img, k=2)
+        p2 = extract_palette_bgr01(img, k=2)
+        self.assertEqual(len(p1), 2)
+        self.assertEqual(len(p2), 2)
+        for (c1, w1), (c2, w2) in zip(p1, p2):
+            self.assertAlmostEqual(w1, w2, places=6)
+            for a, b in zip(c1, c2):
+                self.assertAlmostEqual(a, b, places=6)
+        self.assertGreaterEqual(p1[0][1], p1[1][1])
+        wsum = sum(w for _, w in p1)
+        self.assertAlmostEqual(wsum, 1.0, places=4)
+        # 权重最大的簇应是深灰主体（RGB 三分量接近且较小）
+        dom = np.asarray(p1[0][0], dtype=np.float32)
+        self.assertLess(float(dom.max()), 0.45)
+
+    def test_procedural_new_shapes_and_bounds(self):
+        from tabletop_pipeline.procedural import build_object, infer_shape
+        self.assertEqual(infer_shape("眼镜盒"), "glasses_case")
+        self.assertEqual(infer_shape("笔袋"), "glasses_case")
+        self.assertEqual(infer_shape("钢笔"), "pen")
+        self.assertEqual(infer_shape("pen_black"), "pen")
+        self.assertEqual(infer_shape("合盖笔记本"), "laptop_closed")
+        self.assertEqual(infer_shape("pencil"), "box")
+
+        lap = build_object("laptop_closed", {"width": 36.0, "depth": 26.0, "height": 2.4})
+        v = np.asarray(lap["mesh"].verts, dtype=np.float64)
+        ext = v.max(axis=0) - v.min(axis=0)
+        self.assertGreater(len(lap["mesh"].faces), 100)
+        self.assertAlmostEqual(float(ext[0]), 36.0, delta=0.3)
+        self.assertAlmostEqual(float(ext[1]), 2.4, delta=0.05)
+        self.assertAlmostEqual(float(ext[2]), 26.0, delta=0.3)
+        self.assertAlmostEqual(float(v[:, 1].min()), 0.0, places=4)
+
+        case = build_object("glasses_case", {"width": 16.0, "depth": 6.2, "height": 4.0})
+        vc = np.asarray(case["mesh"].verts, dtype=np.float64)
+        ec = vc.max(axis=0) - vc.min(axis=0)
+        self.assertAlmostEqual(float(ec[0]), 16.0, delta=0.4)
+        self.assertAlmostEqual(float(ec[2]), 6.2, delta=0.4)
+        self.assertAlmostEqual(float(ec[1]), 4.0, delta=0.05)
+
+        pen = build_object("pen", {"width": 14.5, "depth": 1.15, "height": 1.15})
+        vp = np.asarray(pen["mesh"].verts, dtype=np.float64)
+        ep = vp.max(axis=0) - vp.min(axis=0)
+        self.assertAlmostEqual(float(ep[0]), 14.5, delta=0.2)
+        self.assertAlmostEqual(float(ep[1]), 1.15, delta=0.08)
+        self.assertAlmostEqual(float(ep[2]), 1.15, delta=0.08)
+        faces_detail = len(pen["mesh"].faces)
+
+        # 提供俯拍裁图时直接用照片平铺笔杆、不再添加顶部笔夹几何
+        photo = np.zeros((64, 64, 3), dtype=np.float32)
+        photo[:, :] = (0.35, 0.55, 0.85)  # 偏粉（BGR）
+        pen_photo = build_object("pen", {"width": 14.5, "depth": 1.15, "height": 1.15},
+                                 textures={"top": photo})
+        self.assertLess(len(pen_photo["mesh"].faces), faces_detail)
+        self.assertIsNotNone(pen_photo["atlas"])
+        # 平面投影 UV 让纹理 v 覆盖整个 [0,1] 区间
+        uvs = np.asarray(getattr(pen_photo["mesh"], "uvs", None) if hasattr(pen_photo["mesh"], "uvs")
+                         else [], dtype=np.float64)
+        if uvs.size:
+            self.assertLessEqual(float(uvs[:, 1].min()), 0.01)
+            self.assertGreaterEqual(float(uvs[:, 1].max()), 0.99)
+
+    def test_mouse_photo_auto_color_picks_dark_shell(self):
+        from tabletop_pipeline.procedural import build_object
+        img = np.zeros((256, 256, 3), dtype=np.float32)
+        img[:, :] = (0.94, 0.94, 0.93)  # 白桌面
+        yy, xx = np.mgrid[0:256, 0:256]
+        m = ((xx - 128) / 88.0) ** 2 + ((yy - 128) / 70.0) ** 2 <= 1.0
+        img[m] = (0.12, 0.12, 0.14)  # 深灰鼠标主体
+        img[90:104, 100:150] = (0.92, 0.92, 0.92)  # 高光
+        res = build_object("mouse", {"width": 10.5, "depth": 6.0, "height": 2.7, "wheel": 0.0},
+                           textures={"top": img})
+        kd = np.asarray(res["kd"], dtype=np.float64)
+        self.assertLess(float(kd.mean()), 0.30)
+        self.assertGreater(len(res["mesh"].faces), 100)
+
+    def test_layout_dims_and_poly_collision_for_new_shapes(self):
+        from tabletop_pipeline.layout import _procedural_dims_and_height, _procedural_footprint_hull
+        h_lap, d_lap = _procedural_dims_and_height({"label": "合盖笔记本", "shape": "laptop_closed",
+                                                    "thickness_cm": 2.6}, 36.0, 26.0)
+        self.assertAlmostEqual(h_lap, 2.6, places=4)
+        self.assertAlmostEqual(d_lap["width"], 36.0, places=4)
+        h_case, d_case = _procedural_dims_and_height({"label": "眼镜盒", "shape": "glasses_case"}, 16.0, 6.2)
+        self.assertAlmostEqual(h_case, 4.0, places=4)
+        self.assertAlmostEqual(d_case["depth"], 6.2, places=4)
+        h_pen, d_pen = _procedural_dims_and_height({"label": "钢笔", "shape": "pen"}, 14.5, 0.4)
+        self.assertGreaterEqual(h_pen, 0.8)
+        self.assertLessEqual(h_pen, 1.5)
+        self.assertAlmostEqual(d_pen["depth"], h_pen, places=5)
+        h_mouse, d_mouse = _procedural_dims_and_height(
+            {"label": "鼠标", "shape": "mouse", "wheel": False}, 10.5, 6.0)
+        self.assertAlmostEqual(d_mouse["wheel"], 0.0, places=4)
+        self.assertAlmostEqual(h_mouse, 3.5, places=4)
+        hull = _procedural_footprint_hull("glasses_case", {"width": 16.0, "depth": 6.2, "height": 4.0},
+                                          {}, 16.0, 6.2, 4.0)
+        self.assertIsNotNone(hull)
+        self.assertGreaterEqual(len(hull), 3)
+
+    def test_occluder_polygon_inpainted_from_base_texture(self):
+        """放在底物体上的子物体（如笔记本盖上的笔）应在底物体顶面贴图中被修补掉。"""
+        import cv2
+        from tabletop_pipeline.geometry import OrientedFootprint
+        from tabletop_pipeline.textures import crop_oriented_top_texture
+
+        table_cm = [60.0, 40.0]
+        px_per_cm = 8.0
+        rect = np.full((320, 480, 3), 90, dtype=np.uint8)  # 均匀深灰底面
+        # 俯视图中心画一条亮粉色遮挡物（模拟笔）
+        cv2.rectangle(rect, (236, 100), (244, 220), (120, 60, 220), -1)
+        fp = OrientedFootprint(cx=0.0, cz=0.0, width=20.0, depth=12.0, yaw_deg=0.0)
+        occluder = np.array([[-0.5, -6.0], [0.5, -6.0], [0.5, 6.0], [-0.5, 6.0]], dtype=np.float64)
+        raw = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96),
+                                        clean_table_bg=False)
+        cleaned = crop_oriented_top_texture(rect, fp, table_cm, px_per_cm, out_size=(160, 96),
+                                            clean_table_bg=False,
+                                            occluder_polygons_world=[occluder])
+        # 原裁剪中心应保留粉色像素；修补后中心应回到深灰底面
+        self.assertGreater(float(raw[48, 80, 2]), 150.0)
+        self.assertLess(float(cleaned[48, 80, 2]), 140.0)
+        self.assertLess(abs(float(cleaned[48, 80].mean()) - 90.0), 25.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
