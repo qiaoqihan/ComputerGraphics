@@ -517,6 +517,71 @@ class TestAssetAndValidate(unittest.TestCase):
             self.assertEqual(n_v, n_vt)
 
 
+    def test_cluster_decimation_and_corner_uv(self):
+        """UV 接缝网格：顶点聚类兜底不产生退化面，角点 UV 写出为分离 v/vt 索引。"""
+        from tabletop_pipeline.asset_norm import (
+            _cluster_decimate_with_uv, _welded_connectivity_stats)
+        from tabletop_pipeline.obj_writer import write_obj_corner_uvs
+
+        # 单位立方体：每个面顶点独立（模拟 UV 接缝把同一位置顶点复制成多份）
+        quads = [
+            ([-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1]),
+            ([-1, -1, 1], [-1, 1, 1], [1, 1, 1], [1, -1, 1]),
+            ([-1, -1, -1], [-1, -1, 1], [1, -1, 1], [1, -1, -1]),
+            ([-1, 1, -1], [1, 1, -1], [1, 1, 1], [-1, 1, 1]),
+            ([-1, -1, -1], [-1, 1, -1], [-1, 1, 1], [-1, -1, 1]),
+            ([1, -1, -1], [1, -1, 1], [1, 1, 1], [1, 1, -1]),
+        ]
+        V, F, UV = [], [], []
+        for qi, q in enumerate(quads):
+            base = len(V)
+            V.extend(q)
+            for k, (u, v) in enumerate([(0, 0), (1, 0), (1, 1), (0, 1)]):
+                # 每个面映射到图集中不同区块，强化接缝
+                UV.append([(qi % 3) / 3.0 + u / 3.0, (qi // 3) / 2.0 + v / 2.0])
+            F.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]])
+        V, F, UV = np.asarray(V, float), np.asarray(F, int), np.asarray(UV, float)
+        # 焊合后应为闭合流形：无边界边；删一个面后应出现边界边
+        self.assertEqual(_welded_connectivity_stats(V, F)["boundary_edges"], 0)
+        self.assertGreater(_welded_connectivity_stats(V, F[:-1])["boundary_edges"], 0)
+
+        Vc, Fc, Uc = _cluster_decimate_with_uv(V, F, UV, target_faces=8)
+        self.assertGreater(len(Fc), 0)
+        self.assertLessEqual(len(Fc), len(F))
+        self.assertTrue(np.all(Fc >= 0) and np.all(Fc < len(Vc)))
+        self.assertTrue(np.all((Fc[:, 0] != Fc[:, 1]) & (Fc[:, 1] != Fc[:, 2])
+                               & (Fc[:, 0] != Fc[:, 2])))
+        # 每个新面角点 UV 必须来自某个原始面的角点（不得跨接缝插值出中间值）
+        orig_corners = {tuple(np.round(x, 6)) for x in UV[F].reshape(-1, 2)}
+        for row in Uc.reshape(-1, 2):
+            self.assertIn(tuple(np.round(row, 6)), orig_corners)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cube.obj"
+            write_obj_corner_uvs(p, "cube", Vc, Uc, Fc, mtllib="cube.mtl",
+                                 mat_name="cube_mat", scale_to_units=0.1)
+            lines = p.read_text(encoding="utf-8").splitlines()
+            n_v = sum(1 for ln in lines if ln.startswith("v "))
+            n_vt = sum(1 for ln in lines if ln.startswith("vt "))
+            self.assertLess(n_v, len(Uc) * 3)  # 共享顶点，不按面复制 v
+            self.assertLessEqual(n_vt, len(Uc) * 3)
+            face_lines = [ln for ln in lines if ln.startswith("f ")]
+            self.assertEqual(len(face_lines), len(Fc))
+            vts = [[float(x) for x in ln.split()[1:3]] for ln in lines if ln.startswith("vt ")]
+            for fi, ln in enumerate(face_lines):
+                parts = ln.split()[1:]
+                self.assertEqual(len(parts), 3)
+                self.assertTrue(all("/" in t for t in parts))
+                for ci, tok in enumerate(parts):
+                    vi, ti = tok.split("/")
+                    self.assertGreaterEqual(int(vi), 1)
+                    self.assertLessEqual(int(vi), n_v)
+                    self.assertGreaterEqual(int(ti), 1)
+                    self.assertLessEqual(int(ti), n_vt)
+                    # 写出 v 向上（1-v），应与面角点 UV 对应
+                    self.assertAlmostEqual(vts[int(ti) - 1][0], float(Uc[fi, ci, 0]), places=4)
+                    self.assertAlmostEqual(vts[int(ti) - 1][1], 1.0 - float(Uc[fi, ci, 1]), places=4)
+
     def test_mask_guided_texture_cleanup(self):
         """带实例 mask 的顶面裁剪：mask 外背景应被修复为物体颜色，而不是残留桌面背景。"""
         import cv2

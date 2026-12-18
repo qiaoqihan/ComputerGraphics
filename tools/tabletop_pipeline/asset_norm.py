@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from .io_utils import ensure_dir, imwrite_unicode
-from .obj_writer import write_mtl, write_obj
+from .obj_writer import write_mtl, write_obj, write_obj_corner_uvs
 from .textures import mean_rgb_bgr01
 
 UP_AXIS_MATRICES = {
@@ -345,6 +345,137 @@ def _material_color(mesh, tex_bgr: np.ndarray | None) -> tuple[float, float, flo
     return (0.65, 0.65, 0.68)
 
 
+def _cluster_decimate_with_uv(V: np.ndarray, F: np.ndarray, UV: np.ndarray,
+                              target_faces: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """保 UV 的顶点聚类减面（接缝鲁棒兜底）。
+
+    以规则体素格子把顶点聚类到格子内原始顶点质心，逐面记录其来源原始三角面，
+    并直接复制来源面的三个角点 UV，因此每个面角点携带独立的 UV 索引：UV 接缝
+    两侧的面保留各自图集坐标，不会跨图集插值。常用于高面数且沿 UV 接缝严重
+    分裂的扫描/生成资产（QEM 会把接缝岛屿拆成裂缝）。
+    """
+    V = np.asarray(V, dtype=np.float64)
+    F = np.asarray(F, dtype=np.int64)
+    UV = np.asarray(UV, dtype=np.float64)
+    if len(UV) != len(V):
+        raise ValueError("顶点聚类 UV 绑定需要逐顶点 UV")
+    UVF = UV[F].copy()  # (M,3,2) 每面角点 UV（管线内部 v 向下约定）
+    mn = V.min(axis=0)
+    ext = np.maximum(V.max(axis=0) - mn, 1e-9)
+    diag = float(np.linalg.norm(ext))
+    target = max(4, int(target_faces))
+
+    # 抽样估计原始表面积，用于初始化体素边长（随后按实测面数迭代修正）
+    stride = max(1, len(F) // 50000)
+    Fs = F[::stride]
+    tri_s = V[Fs]
+    area_est = float(np.sum(np.linalg.norm(
+        np.cross(tri_s[:, 1] - tri_s[:, 0], tri_s[:, 2] - tri_s[:, 0]), axis=1)) * 0.5 * stride)
+    area_est = max(area_est, 1e-12)
+    cell = float(np.sqrt(max(12.0 * area_est / target, 1e-12)))
+    cell = min(max(cell, diag * 5e-4), diag * 0.25)
+
+    def _cluster_once(step: float):
+        cid = np.floor((V - mn) / step).astype(np.int64)
+        nxy = np.maximum(cid.max(axis=0) + 1, 1)
+        flat = (cid[:, 0] * nxy[1] + cid[:, 1]) * nxy[2] + cid[:, 2]
+        _, first_idx, inv, counts = np.unique(
+            flat, return_index=True, return_inverse=True, return_counts=True)
+        nc = len(first_idx)
+        Vc = np.zeros((nc, 3), dtype=np.float64)
+        np.add.at(Vc, inv, V)
+        Vc /= counts[:, None]
+        F2 = inv[F]
+        ok = (F2[:, 0] != F2[:, 1]) & (F2[:, 1] != F2[:, 2]) & (F2[:, 2] != F2[:, 0])
+        idx_ok = np.where(ok)[0]
+        F2 = F2[ok]
+        U2 = UVF[idx_ok]
+        if len(F2) == 0:
+            return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3, 2)), 0
+        # 去重面：合并后同一顶点三元组只保留一个来源面
+        fs = np.sort(F2, axis=1)
+        fkey = (fs[:, 0].astype(np.int64) * nc + fs[:, 1]) * nc + fs[:, 2]
+        _, keep = np.unique(fkey, return_index=True)
+        keep.sort()
+        F2 = F2[keep]
+        U2 = U2[keep]
+        orig_idx = idx_ok[keep]
+        # 朝向与原始面对齐（格子质心可能让少数薄面翻面）
+        tri_new = Vc[F2]
+        n_new = np.cross(tri_new[:, 1] - tri_new[:, 0], tri_new[:, 2] - tri_new[:, 0])
+        tri_old = V[F[orig_idx]]
+        n_old = np.cross(tri_old[:, 1] - tri_old[:, 0], tri_old[:, 2] - tri_old[:, 0])
+        flip = np.einsum("ij,ij->i", n_new, n_old) < 0.0
+        if np.any(flip):
+            F2[flip] = F2[flip][:, [0, 2, 1]]
+            U2[flip] = U2[flip][:, [0, 2, 1]]
+            n_new[flip] = -n_new[flip]
+        area_ok = np.linalg.norm(n_new, axis=1) > diag * diag * 1e-12
+        F2 = F2[area_ok]
+        U2 = U2[area_ok]
+        # 去除未被引用的聚类顶点
+        used = np.unique(F2)
+        remap = -np.ones(nc, dtype=np.int64)
+        remap[used] = np.arange(len(used), dtype=np.int64)
+        Vc = Vc[used]
+        F2 = remap[F2]
+        return Vc, F2, U2, int(len(F2))
+
+    best = None
+    best_diff = float("inf")
+    for _ in range(5):
+        Vc, F2, U2, nf = _cluster_once(cell)
+        diff = abs(nf - target) / max(target, 1)
+        if diff < best_diff:
+            best = (Vc, F2, U2)
+            best_diff = diff
+        if 0.8 * target <= nf <= 1.25 * target:
+            break
+        if nf == 0:
+            cell *= 0.6
+        else:
+            cell *= float(np.sqrt(nf / target))
+            cell = min(max(cell, diag * 5e-4), diag * 0.35)
+    assert best is not None
+    return best
+
+
+def _welded_connectivity_stats(V: np.ndarray, F: np.ndarray) -> dict[str, float]:
+    """按位置焊合后统计网格边界边比例，用于识别减面引入的 UV 裂缝。
+
+    返回 boundary_edges（只被一个面使用的边）、nonmanifold_edges（被三个及以上面使用）、
+    edge_count、boundary_ratio 与 nonmanifold_ratio。焊合只基于几何位置，与 UV 索引无关，
+    因此 UV 接缝本身不算边界；若减面把接缝两侧顶点拉裂，就会出现大量边界边。
+    """
+    V = np.asarray(V, dtype=np.float64)
+    F = np.asarray(F, dtype=np.int64)
+    if len(V) == 0 or len(F) == 0:
+        return {"boundary_edges": 0, "nonmanifold_edges": 0, "edge_count": 0,
+                "boundary_ratio": 0.0, "nonmanifold_ratio": 0.0}
+    diag = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) or 1.0
+    q = np.round(V / (diag * 1e-6)).astype(np.int64)
+    _, inv = np.unique(q, axis=0, return_inverse=True)
+    Fw = inv[F]
+    ok = (Fw[:, 0] != Fw[:, 1]) & (Fw[:, 1] != Fw[:, 2]) & (Fw[:, 2] != Fw[:, 0])
+    Fw = Fw[ok]
+    if len(Fw) == 0:
+        return {"boundary_edges": 0, "nonmanifold_edges": 0, "edge_count": 0,
+                "boundary_ratio": 0.0, "nonmanifold_ratio": 0.0}
+    # 面去重（忽略绕序）后统计无向边使用次数
+    fs = np.sort(Fw, axis=1)
+    _, keep = np.unique(fs, axis=0, return_index=True)
+    Fw = Fw[np.sort(keep)]
+    edges = np.vstack([Fw[:, [0, 1]], Fw[:, [1, 2]], Fw[:, [2, 0]]])
+    edges = np.sort(edges, axis=1)
+    _, cnt = np.unique(edges, axis=0, return_counts=True)
+    n_edges = int(len(cnt))
+    nb = int((cnt == 1).sum())
+    nm = int((cnt > 2).sum())
+    return {"boundary_edges": nb, "nonmanifold_edges": nm, "edge_count": n_edges,
+            "boundary_ratio": nb / max(n_edges, 1),
+            "nonmanifold_ratio": nm / max(n_edges, 1)}
+
+
 def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
                     target_long_cm: float, up_axis: str = "Y",
                     yaw_offset_deg: float = 0.0, max_faces: int = 12000,
@@ -408,6 +539,9 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
         return V2, F2, UV2
 
     V, F, UV = _clean(V, F, UV)
+    UV_corners: np.ndarray | None = (
+        UV[F].copy() if (UV is not None and len(UV) == len(V)) else None)
+    uv_corner_mode = False
 
     # 4) 面数控制（减少 GPU/软光栅负担；组内建议单物体 5k-15k，本管线默认上限 12k）
     out_faces = int(len(F))
@@ -416,21 +550,52 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
         can_preserve_uv = has_vertex_uv and (not allow_texture_drop_on_decimate)
         can_decimate = (not has_uv) or allow_texture_drop_on_decimate or can_preserve_uv
         if can_preserve_uv:
-            # 带贴图资产：减面后用重心坐标重投影恢复新顶点的 UV
+            # 带贴图资产：先做 QEM 减面；若输出面数远超目标或表面偏差过大，说明
+            # UV 接缝岛屿阻碍了有效减面，再改用保 UV 的顶点聚类兜底。
+            diag_raw = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) or 1.0
+            used_cluster = False
             try:
                 tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
                 dec = tmp.simplify_quadric_decimation(face_count=int(max_faces))
                 V_new = np.asarray(dec.vertices, dtype=np.float64)
                 F_new = np.asarray(dec.faces, dtype=np.int64)
-                UV_new, max_dev = transfer_uv_barycentric(V, F, UV, V_new)
-                V, F, UV = V_new, F_new, UV_new
-                out_faces = int(len(F))
-                warnings.append(
-                    f"已保 UV 减面 {orig_faces} -> {out_faces}"
-                    f"（UV 重心坐标重投影，最大表面偏差 {max_dev:.4g} 模型单位）")
+                if len(F_new) > int(max_faces) * 1.35:
+                    used_cluster = True
+                elif _welded_connectivity_stats(V_new, F_new)["boundary_ratio"] > 0.05:
+                    # QEM 沿 UV 接缝岛屿切出真实裂缝：焊合后的边界边比例显著上升
+                    src_stat = _welded_connectivity_stats(V, F)
+                    dst_stat = _welded_connectivity_stats(V_new, F_new)
+                    if (dst_stat["boundary_edges"] > max(50, 2 * src_stat["boundary_edges"] + 20)
+                            and dst_stat["boundary_ratio"]
+                            > max(0.05, 2.5 * src_stat["boundary_ratio"] + 0.01)):
+                        used_cluster = True
+                if not used_cluster:
+                    UV_new, max_dev = transfer_uv_barycentric(V, F, UV, V_new)
+                    if max_dev > 0.02 * diag_raw:
+                        used_cluster = True
+                    else:
+                        V, F, UV = V_new, F_new, UV_new
+                        out_faces = int(len(F))
+                        warnings.append(
+                            f"保 UV 减面 {orig_faces} -> {out_faces}"
+                            f"（UV 重心坐标重投影，最大表面偏差 {max_dev:.4g} 模型单位）")
             except Exception as e:  # pragma: no cover
-                warnings.append(f"保 UV 减面失败（忽略，保留原网格）: {e}")
-                out_faces = int(len(F))
+                warnings.append(f"保 UV 减面（QEM 重心重投影失败，转顶点聚类）: {e}")
+                used_cluster = True
+            if used_cluster:
+                try:
+                    Vc, Fc, UVc = _cluster_decimate_with_uv(V, F, UV, int(max_faces))
+                    V, F = Vc, Fc
+                    UV = None
+                    UV_corners = UVc
+                    uv_corner_mode = True
+                    out_faces = int(len(F))
+                    warnings.append(
+                        f"保 UV 减面（顶点聚类兜底）{orig_faces} -> {out_faces}"
+                        "（逐面角点保留原图集 UV）")
+                except Exception as e:  # pragma: no cover
+                    warnings.append(f"保 UV 减面失败（忽略，保留原网格）: {e}")
+                    out_faces = int(len(F))
         elif can_decimate:
             try:
                 tmp = trimesh.Trimesh(vertices=V, faces=F, process=False)
@@ -476,12 +641,19 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
     mtl_file = f"{stem}.mtl"
     obj_file = f"{stem}.obj"
     tex_file = None
-    if tex_bgr is not None and UV is not None and write_mtl_map:
+    has_uv_effective = (UV is not None and len(UV) == len(V)) or (
+        uv_corner_mode and UV_corners is not None and len(UV_corners) == len(F))
+    if tex_bgr is not None and has_uv_effective and write_mtl_map:
         tex_file = f"{stem}_tex.png"
         imwrite_unicode(out_dir / tex_file, tex_bgr)
     kd = _material_color(mesh, tex_bgr)
-    write_obj(out_dir / obj_file, name, V_units, UV if (UV is not None and len(UV) == len(V)) else None,
-              F, mtllib=mtl_file, mat_name=mat_name, scale_to_units=1.0)
+    if uv_corner_mode and UV_corners is not None:
+        write_obj_corner_uvs(out_dir / obj_file, name, V_units, UV_corners, F,
+                             mtllib=mtl_file, mat_name=mat_name, scale_to_units=1.0)
+    else:
+        write_obj(out_dir / obj_file, name, V_units,
+                  UV if (UV is not None and len(UV) == len(V)) else None,
+                  F, mtllib=mtl_file, mat_name=mat_name, scale_to_units=1.0)
     write_mtl(out_dir / mtl_file, mat_name, kd=kd, ks=0.20, ns=35.0,
               map_kd=tex_file if tex_file else None)
 
@@ -491,7 +663,7 @@ def normalize_asset(src_path: str | Path, out_dir: str | Path, name: str,
         "obj_file": obj_file,
         "mtl_file": mtl_file,
         "texture_file": tex_file,
-        "has_uv": bool(UV is not None and len(UV) == len(V)),
+        "has_uv": bool(has_uv_effective),
         "original_faces": orig_faces,
         "faces": out_faces,
         "warnings": warnings,
